@@ -65,7 +65,7 @@ class _BinarySTE(torch.autograd.Function):
 
 
 class RippleModel(nn.Module):
-    def __init__(self, layers=2, act="binary", readout="bits"):
+    def __init__(self, layers=2, act="binary", readout="bits", bits=BITS):
         super().__init__()
         if layers not in (1, 2):
             raise ValueError("layers は1か2")
@@ -75,6 +75,9 @@ class RippleModel(nn.Module):
             raise ValueError("readout は bits か table")
         self.layers = layers
         self.act = act
+        # 升の層のビット数。推論側は32だけを持つ。ほかの値は検証損失の足切り用
+        self.bits = bits
+        self.half = bits // 2
         # anneal: clamp(k·z + 0.5, 0, 1)。kを学習の進みで上げ、Noneなら2値（STE）
         self.anneal_k = 1.0 if act == "anneal" else None
         # table: 段階2。256通りの行を自由に持つ。行 = ビットごとの行の和 + 残差。
@@ -86,13 +89,13 @@ class RippleModel(nn.Module):
         self.register_buffer("psqt_flip", torch.from_numpy(_psqt_board_flip()), persistent=False)
 
         # 合計がおよそ標準偏差1になる大きさで始める。層1は1升に約13行が立つ
-        self.t1 = nn.Parameter(torch.empty(L1_ROWS, HALF).uniform_(-0.45, 0.45))
+        self.t1 = nn.Parameter(torch.empty(L1_ROWS, self.half).uniform_(-0.45, 0.45))
         # 層2: 畳み込みの重みの前半（出力の前半16）[16, 32, 3, 3]
-        self.t2 = nn.Parameter(torch.empty(HALF, BITS, 3, 3).uniform_(-0.1, 0.1))
-        self.c2 = nn.Parameter(torch.zeros(81, HALF))
-        self.tk = nn.Parameter(torch.empty(KING_ROWS, HALF).uniform_(-0.1, 0.1))
+        self.t2 = nn.Parameter(torch.empty(self.half, self.bits, 3, 3).uniform_(-0.1, 0.1))
+        self.c2 = nn.Parameter(torch.zeros(81, self.half))
+        self.tk = nn.Parameter(torch.empty(KING_ROWS, self.half).uniform_(-0.1, 0.1))
         # 読み出しの段階1（ビットごとの行）[81, 32, 64]
-        self.u = nn.Parameter(torch.empty(81, BITS, GHALF).uniform_(-0.05, 0.05))
+        self.u = nn.Parameter(torch.empty(81, self.bits, GHALF).uniform_(-0.05, 0.05))
         if readout == "table":
             self.resid = nn.Parameter(torch.zeros(81, GROUPS, 256, GHALF))
         self.hand = nn.Parameter(torch.zeros(HAND_ROWS, GHALF))
@@ -122,10 +125,10 @@ class RippleModel(nn.Module):
 
     def tables(self):
         t1 = self._pad(self._tie(self.t1, self.l1_flip))
-        w2 = torch.cat([self.t2, self.t2.roll(HALF, dims=1).flip(2, 3)], dim=0)
+        w2 = torch.cat([self.t2, self.t2.roll(self.half, dims=1).flip(2, 3)], dim=0)
         c2 = torch.cat([self.c2, self.c2.flip(0)], dim=1)
         tk = self._pad(self._tie(self.tk, self.king_flip))
-        u = torch.cat([self.u, self.u.flip(0).roll(HALF, dims=1)], dim=2)
+        u = torch.cat([self.u, self.u.flip(0).roll(self.half, dims=1)], dim=2)
         hand = self._pad(self._tie(self.hand, self.hand_flip))
         ksq = self._pad(self._tie(self.ksq, self.ksq_flip))
         g0 = torch.cat([self.g0, self.g0])
@@ -149,21 +152,21 @@ class RippleModel(nn.Module):
         """升の層の状態を返す。l1: [B,81,21]、kr: [B,81,2]（long）。"""
         b = l1.shape[0]
         z1 = F.embedding_bag(l1.view(-1, L1_PER_SQ), tb["t1"], mode="sum",
-                             padding_idx=L1_ROWS).view(b, 81, BITS)
+                             padding_idx=L1_ROWS).view(b, 81, self.bits)
         s1 = self.activate(z1)
         if self.layers == 1:
             return z1, s1, None, s1
-        x = s1.view(b, 9, 9, BITS).permute(0, 3, 1, 2)
-        z2 = F.conv2d(x, tb["w2"], padding=1).permute(0, 2, 3, 1).reshape(b, 81, BITS)
+        x = s1.view(b, 9, 9, self.bits).permute(0, 3, 1, 2)
+        z2 = F.conv2d(x, tb["w2"], padding=1).permute(0, 2, 3, 1).reshape(b, 81, self.bits)
         z2 = z2 + tb["c2"] + F.embedding_bag(
             kr.view(-1, 2), tb["tk"], mode="sum", padding_idx=KING_ROWS
-        ).view(b, 81, BITS)
+        ).view(b, 81, self.bits)
         s2 = self.activate(z2)
         return z1, s1, z2, s2
 
     def head(self, tb, s2, hand, ksq, codes, stm):
         b = s2.shape[0]
-        g = s2.reshape(b, 81 * BITS) @ tb["u"].reshape(81 * BITS, GLOBAL)
+        g = s2.reshape(b, 81 * self.bits) @ tb["u"].reshape(81 * self.bits, GLOBAL)
         g = g + tb["g0"]
         if self.readout == "table":
             bits = (s2.detach() > 0.5).view(b, 81, GROUPS, 8).long()
@@ -193,6 +196,8 @@ class RippleModel(nn.Module):
     # ---- 書き出し ----
     @torch.no_grad()
     def export(self, path, lineage):
+        if self.bits != BITS:
+            raise ValueError(f"推論側は{BITS}ビットだけを持つ")
         tb = {k: v.detach().float().cpu() for k, v in self.tables().items()}
         # 層2の表 [k][d][n]、d = (df+1)*3+(dr+1)。conv の重みは [n][k][i][j]
         t2 = tb["w2"].permute(1, 2, 3, 0).reshape(BITS, 9, BITS)

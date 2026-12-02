@@ -51,7 +51,7 @@ def change_counts(s, s_next):
     """反転したビットの数と、変わった部分状態の数（1局面あたり、平均）。"""
     diff = (s != s_next)
     flips = diff.sum(dim=(1, 2)).float().mean()
-    groups = diff.view(diff.shape[0], 81, 4, 8).any(dim=3).sum(dim=(1, 2)).float().mean()
+    groups = diff.view(diff.shape[0], 81, -1, 8).any(dim=3).sum(dim=(1, 2)).float().mean()
     return flips, groups
 
 
@@ -88,6 +88,7 @@ def main():
     p.add_argument("--act", default="binary", choices=("binary", "relaxed", "anneal"))
     p.add_argument("--anneal-end", type=float, default=0.8,
                    help="anneal で連続値を使う区間（総ステップに対する割合）。後は2値")
+    p.add_argument("--bits", type=int, default=32, help="升の層のビット数（32以外は書き出せない）")
     p.add_argument("--anneal-kmax", type=float, default=64.0)
     p.add_argument("--readout", default="bits", choices=("bits", "table"),
                    help="bits=段階1（ビットごとの行）、table=段階2（256通りの行）")
@@ -118,7 +119,7 @@ def main():
     if args.max_steps:
         total = min(total, args.max_steps)
 
-    model = RippleModel(layers=args.layers, act=args.act, readout=args.readout).to(device)
+    model = RippleModel(layers=args.layers, act=args.act, readout=args.readout, bits=args.bits).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.peak_lr)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: lr_lambda(s, args.warmup_steps, total, args.min_lr, args.peak_lr))
@@ -224,6 +225,11 @@ def main():
 
     v = validate(model, valid, device)
     print(f"最終 valid {v:.5f}（最良 {min(best, v):.5f}）", file=sys.stderr, flush=True)
+    if args.bits != 32:
+        torch.save({"model": model.state_dict()}, args.out + ".final.ckpt")
+        print(f"書き出し: {args.out}.final.ckpt（{args.bits}ビットは推論側に書き出せない）",
+              file=sys.stderr, flush=True)
+        return
     model.export(args.out, f"ripple layers={args.layers} act={args.act} readout={args.readout} name={args.name} "
                            f"data={args.data} n={train.n} step={step} valid={v:.5f}")
     print(f"書き出し: {args.out}", file=sys.stderr, flush=True)
