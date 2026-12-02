@@ -131,7 +131,7 @@ impl RippleNet {
             }
         }
         self.t2n = t;
-        self.qnet = Some(Box::new(incr::QNet::new(&self)));
+        self.qnet = incr::QNet::new(&self).map(Box::new);
         self
     }
 

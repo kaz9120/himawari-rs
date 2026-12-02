@@ -1,9 +1,18 @@
 //! 波紋ネットの差分計算（整数）。
 //!
-//! 設計書 第14章の「前回評価した局面との差で直す」方式で持つ。評価のたびに、前回評価した盤と
-//! 今の盤を比べ、入力が変わりうる升だけ層1の合計を作り直す。反転した層1のビットは、見ている
-//! 層2の升（多くて9升）の合計へ表2の行を足し引きする。変わった層2の部分状態ごとに、読み出し表の
-//! 古い行を引き新しい行を足す。親子でも兄弟でも同じ手順で動くので、深さごとの複写は要らない。
+//! 設計書 第14章の「前回評価した局面との差で直す」方式で持つ。探索の進め戻しでは盤の要約
+//! （`Tracker`）だけを直し、駒が変わりうる升を覚えておく。評価のときに、その升のうち前回評価した
+//! 盤と駒が違う升から、変わった行だけを足し引きする。
+//!
+//! - 層1は、升ごとに利きの枠12個の中身を覚えておき、周り・自分・利きの枠のうち変わった行だけ直す
+//! - 反転した層1のビットは、見ている層2の升（多くて9升）の合計へ表2の行を足し引きする
+//! - 玉の行は、駒か区分が変わった升だけ直す
+//! - 変わった層2の部分状態ごとに、読み出し表の古い行を引き新しい行を足す
+//! - 持ち駒・玉の升・駒の点数の近道も、変わった行だけ直す
+//!
+//! 評価済みの祖先から積み上げる方式（NNUEの遅延方式）にしないのは、探索で評価が呼ばれない局面
+//! （評価値のキャッシュに当たった局面など）が多く、評価済みの祖先が平均4〜7手前にあるためである。
+//! 前回評価した局面との進め戻しは平均3〜4回で、こちらのほうが近い。
 //!
 //! 合計は整数で持つ。足し引きの順で結果が変わらないので、全計算（`full`）と1の位まで一致する。
 
@@ -11,36 +20,84 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::features::*;
 use super::{BITS, GLOBAL, GROUP_BITS, GROUPS, H1, H2, RippleBoard, RippleNet};
-use himawari_core::Color;
+use himawari_core::{Color, DirtyPiece, Piece, Square};
 
-/// 升の層の表の刻み（1.0 を何にするか）。
-const S_LAYER: f32 = 1024.0;
-/// 読み出し・持ち駒・玉の升の表の刻み。
-const S_GLOBAL: f32 = 8192.0;
+/// 駒の点数の近道の刻み。
+const S_PSQT: f32 = 65536.0;
 
 /// 整数へ丸めた表。
+///
+/// 升の層の表は i32 で細かく刻む。和が0の近くに集まる網（変化を抑えて学習した網など）では、
+/// 1/16384 の刻みでも局面あたり層2で十数ビットが浮動小数の計算と食い違った。
+/// 読み出しの表は2値化しないので i16 にして、読み込む量を半分にする。
 pub struct QNet {
+    /// 読み出し・持ち駒・玉の升の表の刻み。
+    s_global: f32,
     t1: Vec<i32>,  // [L1_ROWS][BITS]
     t2: Vec<i32>,  // [BITS][9][BITS]
-    t2n: Vec<i32>, // [9][8][16][BITS]
+    t2n: Vec<i32>, // [9][8][16][BITS]（全計算だけで使う）
     c2: Vec<i32>,  // [81][BITS]
     tk: Vec<i32>,  // [KING_ROWS][BITS]
-    readout: Vec<i32>,
+    readout: Vec<i16>,
     hand: Vec<i32>,
     ksq: Vec<i32>,
     g0: Vec<i32>,
+    psqt_board: Vec<i32>,
+    psqt_hand: Vec<i32>,
     /// 後段の重みを転置したもの（出力を内側に回してベクトル化する）
     w1t: Vec<[f32; H1]>,
     w2t: Vec<[f32; H2]>,
 }
 
-fn q(v: &[f32], s: f32) -> Vec<i32> {
+fn q32(v: &[f32], s: f32) -> Vec<i32> {
     v.iter().map(|&x| (x * s).round() as i32).collect()
 }
 
+/// i16 に収まらない値があれば None。
+fn q16(v: &[f32], s: f32) -> Option<Vec<i16>> {
+    v.iter()
+        .map(|&x| i16::try_from((x * s).round() as i32).ok())
+        .collect()
+}
+
+/// 表の値が i16 に収まる最大の2のべき乗の刻み（上限 2^16）。収まらなければ None。
+fn i16_scale(tables: &[&[f32]]) -> Option<f32> {
+    let m = tables
+        .iter()
+        .flat_map(|t| t.iter())
+        .fold(0f32, |a, &x| a.max(x.abs()));
+    let mut s = 65536f32;
+    while s >= 1.0 {
+        if (m * s).round() <= 32767.0 {
+            return Some(s);
+        }
+        s /= 2.0;
+    }
+    None
+}
+
+/// 升の層の刻み。層2の和は c2・玉の行2本・表2の行 9×32 本の和なので、行の最大値の
+/// 300倍が i32 に収まる最大の2のべき乗（上限 2^24）にする。
+fn layer_scale(tables: &[&[f32]]) -> f32 {
+    let m = tables
+        .iter()
+        .flat_map(|t| t.iter())
+        .fold(0f32, |a, &x| a.max(x.abs()))
+        .max(1e-6);
+    let mut s = (1u32 << 24) as f32;
+    while s > 1.0 && m * s * 300.0 > i32::MAX as f32 {
+        s /= 2.0;
+    }
+    s
+}
+
 impl QNet {
-    pub fn new(net: &RippleNet) -> QNet {
-        let t2 = q(&net.t2, S_LAYER);
+    /// 表が i16 に収まらない網では None（呼び手は浮動小数の全計算へ戻る）。
+    pub fn new(net: &RippleNet) -> Option<QNet> {
+        let s_layer = layer_scale(&[&net.t1, &net.t2, &net.tk, &net.c2]);
+        let s_global = i16_scale(&[&net.readout])?;
+        let (sl, sg) = (s_layer, s_global);
+        let t2 = q32(&net.t2, sl);
         let mut t2n = vec![0i32; 9 * 8 * 16 * BITS];
         for d in 0..9 {
             for g in 0..8 {
@@ -57,46 +114,59 @@ impl QNet {
                 }
             }
         }
-        QNet {
-            t1: q(&net.t1, S_LAYER),
-            t2,
+        Some(QNet {
+            s_global,
+            t1: q32(&net.t1, sl),
+            t2: q32(&net.t2, sl),
             t2n,
-            c2: q(&net.c2, S_LAYER),
-            tk: q(&net.tk, S_LAYER),
-            readout: q(&net.readout, S_GLOBAL),
-            hand: q(&net.hand, S_GLOBAL),
-            ksq: q(&net.ksq, S_GLOBAL),
-            g0: q(&net.g0, S_GLOBAL),
+            c2: q32(&net.c2, sl),
+            tk: q32(&net.tk, sl),
+            readout: q16(&net.readout, sg)?,
+            hand: q32(&net.hand, sg),
+            ksq: q32(&net.ksq, sg),
+            g0: q32(&net.g0, sg),
+            psqt_board: q32(&net.psqt_board, S_PSQT),
+            psqt_hand: q32(&net.psqt_hand, S_PSQT),
             w1t: (0..GLOBAL)
                 .map(|i| std::array::from_fn(|o| net.w1[o * GLOBAL + i]))
                 .collect(),
             w2t: (0..H1)
                 .map(|i| std::array::from_fn(|o| net.w2[o * H1 + i]))
                 .collect(),
-        }
+        })
     }
 }
 
 #[inline(always)]
-fn add_row(acc: &mut [i32; BITS], w: &[i32]) {
-    let w: &[i32; BITS] = w.try_into().unwrap();
-    for n in 0..BITS {
-        acc[n] += w[n];
+fn add_row<T: Copy + Into<i32>, const N: usize>(acc: &mut [i32; N], w: &[T]) {
+    let w: &[T; N] = w.try_into().unwrap();
+    for n in 0..N {
+        acc[n] += w[n].into();
     }
 }
 
 #[inline(always)]
-fn sub_row(acc: &mut [i32; BITS], w: &[i32]) {
-    let w: &[i32; BITS] = w.try_into().unwrap();
-    for n in 0..BITS {
-        acc[n] -= w[n];
+fn sub_row<T: Copy + Into<i32>, const N: usize>(acc: &mut [i32; N], w: &[T]) {
+    let w: &[T; N] = w.try_into().unwrap();
+    for n in 0..N {
+        acc[n] -= w[n].into();
+    }
+}
+
+/// 古い行を引き、新しい行を足す（1回の読み書きで済ませる）。
+#[inline(always)]
+fn swap_row<T: Copy + Into<i32>, const N: usize>(acc: &mut [i32; N], old: &[T], new: &[T]) {
+    let o: &[T; N] = old.try_into().unwrap();
+    let w: &[T; N] = new.try_into().unwrap();
+    for n in 0..N {
+        acc[n] += w[n].into() - o[n].into();
     }
 }
 
 #[inline(always)]
-fn add_g(acc: &mut [i32; GLOBAL], w: &[i32], sign: i32) {
-    let w: &[i32; GLOBAL] = w.try_into().unwrap();
-    for n in 0..GLOBAL {
+fn add32<const N: usize>(acc: &mut [i32; N], w: &[i32], sign: i32) {
+    let w: &[i32; N] = w.try_into().unwrap();
+    for n in 0..N {
         acc[n] += sign * w[n];
     }
 }
@@ -114,16 +184,21 @@ fn binarize(acc: &[i32; BITS]) -> u32 {
 #[derive(Clone)]
 pub struct IncState {
     pub board: RippleBoard,
+    /// [升][枠] 利きの枠の中身（`RippleBoard::effect_slots`）。変わった枠だけ足し引きするのに使う
+    slots: [[u8; SLOTS]; 81],
     z1: [[i32; BITS]; 81],
     pub bits1: [u32; 81],
     z2: [[i32; BITS]; 81],
     pub bits2: [u32; 81],
     pub global: [i32; GLOBAL],
+    /// 駒の点数の近道（先手から見た値、刻み `S_PSQT`）
+    psq: i32,
 }
 
 /// 計測の数（設計書 第11章）。全スレッドの合計。
 pub struct Stats {
     pub evals: AtomicU64,
+    pub changed: AtomicU64,
     pub l1_squares: AtomicU64,
     pub l1_flips: AtomicU64,
     pub l2_squares: AtomicU64,
@@ -133,6 +208,7 @@ pub struct Stats {
 
 pub static STATS: Stats = Stats {
     evals: AtomicU64::new(0),
+    changed: AtomicU64::new(0),
     l1_squares: AtomicU64::new(0),
     l1_flips: AtomicU64::new(0),
     l2_squares: AtomicU64::new(0),
@@ -151,8 +227,9 @@ pub fn report() -> String {
     let e = STATS.evals.load(Ordering::Relaxed).max(1) as f64;
     let per = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / e;
     format!(
-        "ripple evals {} l1_squares {:.1} l1_flips {:.1} l2_squares {:.1} l2_groups {:.1} king_moves {:.3}",
+        "ripple evals {} changed {:.2} l1_squares {:.1} l1_flips {:.1} l2_squares {:.1} l2_groups {:.1} king_moves {:.3}",
         e,
+        per(&STATS.changed),
         per(&STATS.l1_squares),
         per(&STATS.l1_flips),
         per(&STATS.l2_squares),
@@ -161,68 +238,59 @@ pub fn report() -> String {
     )
 }
 
+#[inline(always)]
+fn t1_row(qn: &QNet, r: usize) -> &[i32] {
+    &qn.t1[r * BITS..(r + 1) * BITS]
+}
+
+#[inline(always)]
+fn tk_row(qn: &QNet, r: usize) -> &[i32] {
+    &qn.tk[r * BITS..(r + 1) * BITS]
+}
+
+#[inline(always)]
+fn readout_row(qn: &QNet, s: usize, j: usize, v: usize) -> &[i16] {
+    let o = ((s * GROUPS + j) * 256 + v) * GLOBAL;
+    &qn.readout[o..o + GLOBAL]
+}
+
+/// 玉の行の番号。玉がいなければ None。
+#[inline(always)]
+fn king_row(c: usize, code: u8, s: usize, k: u8) -> Option<usize> {
+    (k < 81).then(|| {
+        (c * PIECE_CODES + code as usize) * KING_REGIONS + geo().region[s][k as usize] as usize
+    })
+}
+
 fn l1_sum(qn: &QNet, b: &RippleBoard, s: usize) -> [i32; BITS] {
     let mut rows = [0u16; L1_PER_SQ];
     b.l1_rows(s, &mut rows);
     let mut a = [0i32; BITS];
     for &r in &rows {
         if r != L1_PAD {
-            let o = r as usize * BITS;
-            add_row(&mut a, &qn.t1[o..o + BITS]);
+            add_row(&mut a, t1_row(qn, r as usize));
         }
     }
     a
 }
 
-fn king_part(qn: &QNet, b: &RippleBoard, s: usize, acc: &mut [i32; BITS], sign: i32) {
-    for kr in b.king_rows(s) {
-        if (kr as usize) < KING_ROWS {
-            let o = kr as usize * BITS;
-            if sign > 0 {
-                add_row(acc, &qn.tk[o..o + BITS]);
-            } else {
-                sub_row(acc, &qn.tk[o..o + BITS]);
-            }
-        }
-    }
-}
-
-fn global_rows(qn: &QNet, b: &RippleBoard, g: &mut [i32; GLOBAL], sign: i32) {
-    let mut hrows = Vec::with_capacity(40);
-    b.hand_rows(&mut hrows);
-    for &r in &hrows {
-        add_g(
-            g,
-            &qn.hand[r as usize * GLOBAL..(r as usize + 1) * GLOBAL],
-            sign,
-        );
-    }
-    for r in b.ksq_rows() {
-        if (r as usize) < KSQ_ROWS {
-            add_g(
-                g,
-                &qn.ksq[r as usize * GLOBAL..(r as usize + 1) * GLOBAL],
-                sign,
-            );
-        }
-    }
-}
-
-#[inline(always)]
-fn readout_row(qn: &QNet, s: usize, j: usize, v: usize) -> &[i32] {
-    let o = ((s * GROUPS + j) * 256 + v) * GLOBAL;
-    &qn.readout[o..o + GLOBAL]
+/// 持ち駒の行。「何枚目か」の行を、持っている枚数ぶん全部立てる。
+fn hand_row_range(c: usize, k: usize, n: u8) -> std::ops::Range<usize> {
+    let base = c * HAND_PER_COLOR + HAND_MAX[..k].iter().sum::<usize>();
+    base..base + (n as usize).min(HAND_MAX[k])
 }
 
 /// 全部を計算し直す（整数）。
 pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
     let mut st = IncState {
         board: b.clone(),
+        slots: std::array::from_fn(|s| b.effect_slots(s)),
         z1: [[0; BITS]; 81],
         bits1: [0; 81],
         z2: [[0; BITS]; 81],
         bits2: [0; 81],
         global: [0; GLOBAL],
+        psq: 0,
     };
     for s in 0..81 {
         st.z1[s] = l1_sum(qn, b, s);
@@ -231,7 +299,11 @@ pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
     if layers >= 2 {
         for s in 0..81 {
             let mut a: [i32; BITS] = qn.c2[s * BITS..(s + 1) * BITS].try_into().unwrap();
-            king_part(qn, b, s, &mut a, 1);
+            for c in 0..2 {
+                if let Some(r) = king_row(c, b.codes[s], s, b.kings[c]) {
+                    add_row(&mut a, tk_row(qn, r));
+                }
+            }
             let (f, r) = ((s / 9) as i32, (s % 9) as i32);
             for df in -1..=1 {
                 for dr in -1..=1 {
@@ -245,7 +317,7 @@ pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
                         let v = ((src >> (4 * g)) & 15) as usize;
                         if v != 0 {
                             let o = ((d * 8 + g) * 16 + v) * BITS;
-                            add_row(&mut a, &qn.t2n[o..o + BITS]);
+                            add32(&mut a, &qn.t2n[o..o + BITS], 1);
                         }
                     }
                 }
@@ -260,21 +332,45 @@ pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
     for s in 0..81 {
         for j in 0..GROUPS {
             let v = ((st.bits2[s] >> (j * GROUP_BITS)) & 0xff) as usize;
-            add_g(&mut st.global, readout_row(qn, s, j, v), 1);
+            add_row(&mut st.global, readout_row(qn, s, j, v));
+        }
+        st.psq += qn.psqt_board[s * PIECE_CODES + b.codes[s] as usize];
+    }
+    for c in 0..2 {
+        for k in 0..7 {
+            for r in hand_row_range(c, k, b.hands[c][k]) {
+                add32(&mut st.global, &qn.hand[r * GLOBAL..(r + 1) * GLOBAL], 1);
+                st.psq += qn.psqt_hand[r];
+            }
         }
     }
-    global_rows(qn, b, &mut st.global, 1);
+    for r in b.ksq_rows() {
+        if (r as usize) < KSQ_ROWS {
+            let r = r as usize;
+            add32(&mut st.global, &qn.ksq[r * GLOBAL..(r + 1) * GLOBAL], 1);
+        }
+    }
     st
 }
 
 /// 升の集合（81ビット）。
-#[derive(Default, Clone, Copy)]
-struct SqSet(u128);
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SqSet(u128);
 
 impl SqSet {
+    pub const ALL: SqSet = SqSet((1u128 << 81) - 1);
+
     #[inline(always)]
     fn add(&mut self, s: usize) {
         self.0 |= 1u128 << s;
+    }
+    #[inline(always)]
+    fn has(self, s: usize) -> bool {
+        self.0 >> s & 1 == 1
+    }
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        self.0 == 0
     }
     fn iter(self) -> impl Iterator<Item = usize> {
         let mut m = self.0;
@@ -289,58 +385,135 @@ impl SqSet {
     }
 }
 
-#[inline(always)]
-fn off(sq: usize, df: i32, dr: i32) -> Option<usize> {
-    let f = (sq / 9) as i32 + df;
-    let r = (sq % 9) as i32 + dr;
-    ((0..9).contains(&f) && (0..9).contains(&r)).then_some((f * 9 + r) as usize)
-}
-
-/// 升cの駒が変わったとき、層1の入力が変わりうる升を足す。
-/// 周囲8升と自分、桂の位置、8方向の線上（両方の盤で駒がある升まで）。
-fn affected(c: usize, old: &RippleBoard, new: &RippleBoard, out: &mut SqSet) {
-    out.add(c);
-    for &(df, dr) in &DIRS {
-        let (df, dr) = (i32::from(df), i32::from(dr));
-        let mut cur = c;
-        while let Some(n) = off(cur, df, dr) {
-            out.add(n);
-            if old.codes[n] != 0 && new.codes[n] != 0 {
-                break;
+/// 層1の合計を、変わった行だけ足し引きして直す。触った升を返す。
+///
+/// 升cの駒が変わると、変わりうる行は次の3種に限られる。
+/// - c自身の「自分」の行
+/// - 周り8升それぞれの、cを指す「周り」の行
+/// - cを通る8方向の線上の升の、cの側を向いた枠と、cを狙える桂の枠
+///
+/// 線は両方の盤で駒がある升で止める。その先の升からは、手前の駒しか見えない。
+fn l1_delta(
+    qn: &QNet,
+    st: &mut IncState,
+    old: &RippleBoard,
+    b: &RippleBoard,
+    changed: SqSet,
+) -> SqSet {
+    let g = geo();
+    let mut touched = SqSet::default();
+    let mut slot_mask = [0u16; 81];
+    let mut recheck = SqSet::default();
+    for c in changed.iter() {
+        let (o, n) = (old.codes[c] as usize, b.codes[c] as usize);
+        swap_row(
+            &mut st.z1[c],
+            t1_row(qn, L1_SELF + c * PIECE_CODES + o),
+            t1_row(qn, L1_SELF + c * PIECE_CODES + n),
+        );
+        touched.add(c);
+        for d in 0..8 {
+            // 升tから方向dの隣がc。tはcから見て逆向き（7−d）の隣
+            let t = g.neigh[c][7 - d] as usize;
+            if t < 81 {
+                swap_row(
+                    &mut st.z1[t],
+                    t1_row(qn, L1_NEIGHBOR + d * 30 + o),
+                    t1_row(qn, L1_NEIGHBOR + d * 30 + n),
+                );
+                touched.add(t);
             }
-            cur = n;
+            // 方向dの線上の升は、逆向き（7−d）の枠でcの側を見る
+            let len = g.ray_len[c][d] as usize;
+            for &t in &g.rays[c][d][..len] {
+                let t = t as usize;
+                slot_mask[t] |= 1 << (7 - d);
+                recheck.add(t);
+                if old.codes[t] != 0 && b.codes[t] != 0 {
+                    break;
+                }
+            }
+        }
+        for k in 0..4 {
+            let t = g.knight_targets[c][k] as usize;
+            if t < 81 {
+                slot_mask[t] |= 1 << (8 + k);
+                recheck.add(t);
+            }
         }
     }
-    for (df, dr) in [(-1, 2), (1, 2), (1, -2), (-1, -2)] {
-        if let Some(n) = off(c, df, dr) {
-            out.add(n);
+    for t in recheck.iter() {
+        let mut m = slot_mask[t];
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let nc = b.slot_code(t, k);
+            let oc = st.slots[t][k];
+            if nc == oc {
+                continue;
+            }
+            st.slots[t][k] = nc;
+            let row = |code: u8| L1_EFFECT + k * PIECE_CODES + code as usize;
+            match (oc, nc) {
+                (0, _) => add_row(&mut st.z1[t], t1_row(qn, row(nc))),
+                (_, 0) => sub_row(&mut st.z1[t], t1_row(qn, row(oc))),
+                _ => swap_row(&mut st.z1[t], t1_row(qn, row(oc)), t1_row(qn, row(nc))),
+            }
+            touched.add(t);
         }
     }
+    touched
 }
 
-/// 前回評価した状態 `st` を、盤 `b` の状態へ直す。
+/// 前回評価した状態 `st` を、盤 `b` の状態へ直す。盤の全升を比べる。
 pub fn update(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard) {
+    update_from(qn, layers, st, b, SqSet::ALL);
+}
+
+/// 読み出し表の行の付け替え1件。
+#[derive(Clone, Copy, Default)]
+struct GroupChange {
+    s: u8,
+    j: u8,
+    old: u8,
+    new: u8,
+}
+
+/// 前回評価した状態 `st` を、盤 `b` の状態へ直す。駒が変わりうる升は `cand` に限る。
+#[allow(clippy::needless_range_loop)]
+pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard, cand: SqSet) {
     let stats = stats_enabled();
-    let old = &st.board;
     let mut changed = SqSet::default();
-    for s in 0..81 {
-        if old.codes[s] != b.codes[s] {
+    for s in cand.iter() {
+        if st.board.codes[s] != b.codes[s] {
             changed.add(s);
         }
     }
-    let king_moved = old.kings != b.kings;
-
-    // 層1: 入力が変わりうる升を作り直す
-    let mut l1 = SqSet::default();
-    for c in changed.iter() {
-        affected(c, old, b, &mut l1);
+    let king_moved = [
+        st.board.kings[0] != b.kings[0],
+        st.board.kings[1] != b.kings[1],
+    ];
+    if changed.is_empty() && !king_moved[0] && !king_moved[1] && st.board.hands == b.hands {
+        st.board.stm = b.stm;
+        if stats {
+            STATS.evals.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
     }
+    let old = st.board.clone();
+    let old = &old;
+
+    for c in changed.iter() {
+        st.psq += qn.psqt_board[c * PIECE_CODES + b.codes[c] as usize]
+            - qn.psqt_board[c * PIECE_CODES + old.codes[c] as usize];
+    }
+
+    // 層1: 変わった行だけ足し引きし、触った升を2値化し直す
+    let l1 = l1_delta(qn, st, old, b, changed);
     let mut l2_mark = SqSet::default();
     let mut flips = 0u64;
     for s in l1.iter() {
-        let z = l1_sum(qn, b, s);
-        st.z1[s] = z;
-        let nb = binarize(&z);
+        let nb = binarize(&st.z1[s]);
         let diff = nb ^ st.bits1[s];
         if diff == 0 {
             continue;
@@ -378,25 +551,58 @@ pub fn update(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard) {
         }
     }
 
-    // 層2: 玉との位置関係の行
+    // 層2: 玉との位置関係の行。駒の変わった升と、玉が動いた色で区分の変わった升だけ直す
     if layers >= 2 {
-        if king_moved {
-            for s in 0..81 {
-                king_part(qn, old, s, &mut st.z2[s], -1);
-                king_part(qn, b, s, &mut st.z2[s], 1);
-                l2_mark.add(s);
+        for s in changed.iter() {
+            for c in 0..2 {
+                let ro = king_row(c, old.codes[s], s, old.kings[c]);
+                let rn = king_row(c, b.codes[s], s, b.kings[c]);
+                match (ro, rn) {
+                    (Some(o), Some(n)) => swap_row(&mut st.z2[s], tk_row(qn, o), tk_row(qn, n)),
+                    (Some(o), None) => sub_row(&mut st.z2[s], tk_row(qn, o)),
+                    (None, Some(n)) => add_row(&mut st.z2[s], tk_row(qn, n)),
+                    (None, None) => {}
+                }
             }
-        } else {
-            for s in changed.iter() {
-                king_part(qn, old, s, &mut st.z2[s], -1);
-                king_part(qn, b, s, &mut st.z2[s], 1);
+            l2_mark.add(s);
+        }
+        let region = &geo().region;
+        for c in 0..2 {
+            if !king_moved[c] {
+                continue;
+            }
+            let (k0, k1) = (old.kings[c] as usize, b.kings[c] as usize);
+            for s in 0..81 {
+                if changed.has(s) {
+                    continue;
+                }
+                let code = b.codes[s];
+                if k0 < 81 && k1 < 81 {
+                    if region[s][k0] == region[s][k1] {
+                        continue;
+                    }
+                    let base = (c * PIECE_CODES + code as usize) * KING_REGIONS;
+                    swap_row(
+                        &mut st.z2[s],
+                        tk_row(qn, base + region[s][k0] as usize),
+                        tk_row(qn, base + region[s][k1] as usize),
+                    );
+                } else {
+                    if let Some(o) = king_row(c, code, s, k0 as u8) {
+                        sub_row(&mut st.z2[s], tk_row(qn, o));
+                    }
+                    if let Some(n) = king_row(c, code, s, k1 as u8) {
+                        add_row(&mut st.z2[s], tk_row(qn, n));
+                    }
+                }
                 l2_mark.add(s);
             }
         }
     }
 
-    // 層2の状態と読み出し
-    let mut groups = 0u64;
+    // 層2の状態。変わった部分状態を先に集め、読み出し表の行を先読みしてから足し引きする
+    let mut changes = [GroupChange::default(); 81 * GROUPS];
+    let mut nch = 0;
     let mut l2_squares = 0u64;
     for s in l2_mark.iter() {
         l2_squares += 1;
@@ -413,38 +619,183 @@ pub fn update(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard) {
             if (diff >> (j * GROUP_BITS)) & 0xff == 0 {
                 continue;
             }
-            groups += 1;
-            let ov = ((st.bits2[s] >> (j * GROUP_BITS)) & 0xff) as usize;
-            let nv = ((nb >> (j * GROUP_BITS)) & 0xff) as usize;
-            add_g(&mut st.global, readout_row(qn, s, j, ov), -1);
-            add_g(&mut st.global, readout_row(qn, s, j, nv), 1);
+            let ch = GroupChange {
+                s: s as u8,
+                j: j as u8,
+                old: (st.bits2[s] >> (j * GROUP_BITS)) as u8,
+                new: (nb >> (j * GROUP_BITS)) as u8,
+            };
+            for v in [ch.old, ch.new] {
+                let row = readout_row(qn, s, j, v as usize);
+                for off in (0..GLOBAL).step_by(64) {
+                    crate::prefetch::line(row[off..].as_ptr());
+                }
+            }
+            changes[nch] = ch;
+            nch += 1;
         }
         st.bits2[s] = nb;
     }
+    for ch in &changes[..nch] {
+        let (s, j) = (ch.s as usize, ch.j as usize);
+        swap_row(
+            &mut st.global,
+            readout_row(qn, s, j, ch.old as usize),
+            readout_row(qn, s, j, ch.new as usize),
+        );
+    }
 
-    // 持ち駒と玉の升
-    if old.hands != b.hands || king_moved {
-        let old = old.clone();
-        global_rows(qn, &old, &mut st.global, -1);
-        global_rows(qn, b, &mut st.global, 1);
+    // 持ち駒: 枚数の変わった駒種の「何枚目か」の行だけ足し引きする
+    if old.hands != b.hands {
+        for c in 0..2 {
+            for k in 0..7 {
+                let (o, n) = (old.hands[c][k], b.hands[c][k]);
+                if o == n {
+                    continue;
+                }
+                let (lo, hi, sign) = if n > o { (o, n, 1) } else { (n, o, -1) };
+                let full = hand_row_range(c, k, hi);
+                for r in full.start + (lo as usize).min(HAND_MAX[k])..full.end {
+                    add32(&mut st.global, &qn.hand[r * GLOBAL..(r + 1) * GLOBAL], sign);
+                    st.psq += sign * qn.psqt_hand[r];
+                }
+            }
+        }
+    }
+    // 玉の升
+    for c in 0..2 {
+        if !king_moved[c] {
+            continue;
+        }
+        for (k, sign) in [(old.kings[c], -1), (b.kings[c], 1)] {
+            if k < 81 {
+                let r = c * 81 + k as usize;
+                add32(&mut st.global, &qn.ksq[r * GLOBAL..(r + 1) * GLOBAL], sign);
+            }
+        }
     }
     if stats {
         STATS.evals.fetch_add(1, Ordering::Relaxed);
+        STATS
+            .changed
+            .fetch_add(u64::from(changed.0.count_ones()), Ordering::Relaxed);
         STATS
             .l1_squares
             .fetch_add(u64::from(l1.0.count_ones()), Ordering::Relaxed);
         STATS.l1_flips.fetch_add(flips, Ordering::Relaxed);
         STATS.l2_squares.fetch_add(l2_squares, Ordering::Relaxed);
-        STATS.l2_groups.fetch_add(groups, Ordering::Relaxed);
+        STATS.l2_groups.fetch_add(nch as u64, Ordering::Relaxed);
         STATS
             .king_moves
-            .fetch_add(u64::from(king_moved), Ordering::Relaxed);
+            .fetch_add(u64::from(king_moved[0] || king_moved[1]), Ordering::Relaxed);
     }
     st.board = b.clone();
 }
 
+/// 持ち駒の駒種（`PieceType` の番号）から `HAND_KINDS` の添字。
+const HAND_INDEX: [u8; 16] = {
+    let mut t = [0u8; 16];
+    t[10] = 0; // 歩
+    t[11] = 1; // 香
+    t[12] = 2; // 桂
+    t[13] = 3; // 銀
+    t[9] = 4; // 金
+    t[14] = 5; // 角
+    t[15] = 6; // 飛
+    t
+};
+
+#[inline(always)]
+fn hand_index(pc: Piece) -> usize {
+    HAND_INDEX[pc.piece_type().0 as usize] as usize
+}
+
+/// 探索の進め戻しに合わせて、盤の要約を直しておく。評価のときは、前回の評価から駒が
+/// 変わりうる升（`touched`）だけを比べればよい。
+pub struct Tracker {
+    pub cur: RippleBoard,
+    pub touched: SqSet,
+    undo: Vec<Undo>,
+}
+
+#[derive(Clone, Copy)]
+struct Undo {
+    /// 書き換えた升（81は無し）とその前の駒
+    sq: [u8; 2],
+    code: [u8; 2],
+    hands: [[u8; 7]; 2],
+    kings: [u8; 2],
+}
+
+impl Tracker {
+    pub fn new(b: RippleBoard) -> Tracker {
+        Tracker {
+            cur: b,
+            touched: SqSet::ALL,
+            undo: Vec::with_capacity(256),
+        }
+    }
+
+    /// 1手進めた。`d` は進めた手の差分の材料。null moveは `count` が0。
+    #[inline]
+    pub fn push(&mut self, d: &DirtyPiece) {
+        let c = &mut self.cur;
+        let mut u = Undo {
+            sq: [81; 2],
+            code: [0; 2],
+            hands: c.hands,
+            kings: c.kings,
+        };
+        if d.count > 0 {
+            let pc = d.piece_new[0];
+            let us = pc.color().index();
+            if d.from[0] != Square::NONE {
+                let f = d.from[0].index();
+                u.sq[0] = f as u8;
+                u.code[0] = c.codes[f];
+                c.codes[f] = 0;
+                self.touched.add(f);
+            } else {
+                c.hands[us][hand_index(pc)] -= 1;
+            }
+            let to = d.to[0].index();
+            u.sq[1] = to as u8;
+            u.code[1] = c.codes[to];
+            c.codes[to] = piece_code(pc);
+            self.touched.add(to);
+            if d.count == 2 {
+                c.hands[us][hand_index(d.piece_new[1])] += 1;
+            }
+            if d.king_moved {
+                c.kings[us] = to as u8;
+            }
+        }
+        c.stm = c.stm.flip();
+        self.undo.push(u);
+    }
+
+    /// 1手戻した。
+    #[inline]
+    pub fn pop(&mut self) {
+        let Some(u) = self.undo.pop() else {
+            return;
+        };
+        let c = &mut self.cur;
+        for i in (0..2).rev() {
+            let s = u.sq[i] as usize;
+            if s < 81 {
+                c.codes[s] = u.code[i];
+                self.touched.add(s);
+            }
+        }
+        c.hands = u.hands;
+        c.kings = u.kings;
+        c.stm = c.stm.flip();
+    }
+}
+
 /// 後段と駒の点数の近道。`RippleNet::head` と同じ値を、転置した重みで速く計算する
-/// （足す順が違うので、浮動小数の丸めのぶんだけずれうる）。
+/// （足す順と駒の点数の丸めが違うので、そのぶんだけずれうる）。
 #[allow(clippy::needless_range_loop)]
 pub fn head(qn: &QNet, net: &RippleNet, st: &IncState) -> f32 {
     let b = &st.board;
@@ -461,7 +812,7 @@ pub fn head(qn: &QNet, net: &RippleNet, st: &IncState) -> f32 {
         } else {
             second + i - half
         };
-        let x = (st.global[src] as f32 / S_GLOBAL).clamp(0.0, 1.0);
+        let x = (st.global[src] as f32 / qn.s_global).clamp(0.0, 1.0);
         if x == 0.0 {
             continue;
         }
@@ -482,21 +833,12 @@ pub fn head(qn: &QNet, net: &RippleNet, st: &IncState) -> f32 {
     for o in 0..H2 {
         out += net.wo[o] * h2[o].clamp(0.0, 1.0);
     }
-    let mut p = 0f32;
-    for s in 0..81 {
-        p += net.psqt_board[s * PIECE_CODES + b.codes[s] as usize];
-    }
-    b.for_hand_rows(|r| p += net.psqt_hand[r]);
+    let p = st.psq as f32 / S_PSQT;
     if b.stm == Color::Black {
         out + p
     } else {
         out - p
     }
-}
-
-/// 全体の合計を浮動小数へ戻す（後段へ渡す）。
-pub fn global_f32(st: &IncState) -> [f32; GLOBAL] {
-    st.global.map(|x| x as f32 / S_GLOBAL)
 }
 
 #[cfg(test)]
@@ -505,52 +847,83 @@ mod tests {
     use himawari_core::{MoveList, Position, generate_legal};
 
     fn eq(a: &IncState, b: &IncState) -> bool {
-        a.z1 == b.z1
+        a.board == b.board
+            && a.z1 == b.z1
+            && a.slots == b.slots
             && a.bits1 == b.bits1
             && a.z2 == b.z2
             && a.bits2 == b.bits2
             && a.global == b.global
+            && a.psq == b.psq
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
     }
 
     /// 乱数の手順で進め戻しながら、ときどき兄弟や遠い局面へ飛んで差分で直し、全計算と一致させる。
+    /// 盤の要約は `Tracker` で進め戻しに合わせて直し、局面から作り直したものとも一致させる。
+    /// null move・駒打ち・駒取り・成り・玉の移動を含む。
     #[test]
     fn incremental_matches_full() {
         for layers in [1, 2] {
             let net = RippleNet::random_symmetric(11, layers);
-            let qn = QNet::new(&net);
-            let mut seed = 0x9E3779B97F4A7C15u64;
-            let mut rnd = move || {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                seed
-            };
+            let qn = QNet::new(&net).unwrap();
+            let mut rng = Rng(0x9E3779B97F4A7C15);
             let mut checked = 0;
-            for _ in 0..20 {
+            let mut worst = 0f32;
+            let (mut drops, mut captures, mut kings, mut nulls) = (0, 0, 0, 0);
+            for _ in 0..30 {
                 let mut pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
-                let mut st = full(&qn, layers, &RippleBoard::from_position(&pos));
-                let mut stack = Vec::new();
-                for _ in 0..150 {
+                let mut tr = Tracker::new(RippleBoard::from_position(&pos));
+                let mut st = full(&qn, layers, &tr.cur);
+                tr.touched = SqSet::default();
+                // None は null move
+                let mut stack: Vec<Option<himawari_core::Move>> = Vec::new();
+                for _ in 0..200 {
                     let mut list = MoveList::default();
                     generate_legal(&pos, true, &mut list);
                     if list.is_empty() {
                         break;
                     }
-                    if !stack.is_empty() && rnd() % 4 == 0 {
-                        let m = stack.pop().unwrap();
-                        pos.undo_move(m);
+                    if !stack.is_empty() && rng.next().is_multiple_of(4) {
+                        match stack.pop().unwrap() {
+                            Some(m) => pos.undo_move(m),
+                            None => pos.undo_null_move(),
+                        }
+                        tr.pop();
+                    } else if !pos.in_check() && rng.next().is_multiple_of(16) {
+                        pos.do_null_move();
+                        tr.push(&pos.state().dirty);
+                        stack.push(None);
+                        nulls += 1;
                     } else {
-                        let m = list.as_slice()[(rnd() % list.len() as u64) as usize];
+                        let m = list.as_slice()[(rng.next() % list.len() as u64) as usize];
                         pos.do_move(m);
-                        stack.push(m);
+                        let d = pos.state().dirty;
+                        drops += usize::from(d.count == 1 && d.from[0] == Square::NONE);
+                        captures += usize::from(d.count == 2);
+                        kings += usize::from(d.king_moved);
+                        tr.push(&d);
+                        stack.push(Some(m));
                     }
+                    assert_eq!(tr.cur, RippleBoard::from_position(&pos), "盤の要約がずれた");
                     // 評価を飛ばす局面も混ぜ、複数手ぶんの差をまとめて直す
-                    if rnd() % 3 == 0 {
+                    if rng.next().is_multiple_of(3) {
                         continue;
                     }
-                    let b = RippleBoard::from_position(&pos);
-                    update(&qn, layers, &mut st, &b);
-                    let f = full(&qn, layers, &b);
+                    update_from(&qn, layers, &mut st, &tr.cur, tr.touched);
+                    tr.touched = SqSet::default();
+                    let f = full(&qn, layers, &tr.cur);
+                    // 浮動小数の全計算（`RippleNet::evaluate_logit`）とは、丸めのぶんだけずれてよい
+                    let d = (head(&qn, &net, &st) - net.evaluate_logit(&tr.cur)).abs();
+                    worst = worst.max(d);
                     assert!(
                         eq(&st, &f),
                         "層{layers}: 差分と全計算が一致しない: {}",
@@ -559,7 +932,145 @@ mod tests {
                     checked += 1;
                 }
             }
-            assert!(checked > 500);
+            assert!(checked > 1000, "{checked}");
+            println!("層{layers}: 浮動小数の全計算との差の最大 {worst}");
+            assert!(
+                drops > 20 && captures > 50 && kings > 50 && nulls > 20,
+                "手の種類が足りない: 打 {drops} 取 {captures} 玉 {kings} null {nulls}"
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod range_probe {
+    use super::*;
+
+    /// 学習済みの網で、差分の評価値と浮動小数の全計算の差を見る。
+    #[test]
+    #[ignore]
+    fn compare_float() {
+        use himawari_core::{MoveList, Position, generate_legal};
+        let path = std::env::var("HMWR_RIPPLE_NET").unwrap();
+        let net = RippleNet::load(&mut std::fs::File::open(path).unwrap())
+            .unwrap()
+            .prepare();
+        let qn = net.qnet.as_deref().unwrap();
+        let mut seed = 77u64;
+        let mut diffs = Vec::new();
+        let mut psq_diffs = Vec::new();
+        let (mut h1, mut h2) = ([0u64; 6], [0u64; 6]);
+        let (mut b1d, mut b2d, mut gd, mut same2, mut hd_same) = (0u32, 0u32, 0f32, 0, 0f32);
+        for _ in 0..200 {
+            let mut pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
+            for _ in 0..120 {
+                let mut list = MoveList::default();
+                generate_legal(&pos, true, &mut list);
+                if list.is_empty() {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                pos.do_move(list.as_slice()[(seed % list.len() as u64) as usize]);
+                let b = RippleBoard::from_position(&pos);
+                let st = full(qn, net.depth(), &b);
+                let fs = net.compute(&b);
+                for (zs, hist) in [(&fs.z1, &mut h1), (&fs.z2, &mut h2)] {
+                    for &z in zs.iter() {
+                        let a = z.abs();
+                        let i = if a < 1e-4 {
+                            0
+                        } else if a < 1e-3 {
+                            1
+                        } else if a < 1e-2 {
+                            2
+                        } else if a < 1e-1 {
+                            3
+                        } else if a < 1.0 {
+                            4
+                        } else {
+                            5
+                        };
+                        hist[i] += 1;
+                    }
+                }
+                b1d += fs
+                    .bits1
+                    .iter()
+                    .zip(&st.bits1)
+                    .map(|(a, c)| (a ^ c).count_ones())
+                    .sum::<u32>();
+                b2d += fs
+                    .bits2
+                    .iter()
+                    .zip(&st.bits2)
+                    .map(|(a, c)| (a ^ c).count_ones())
+                    .sum::<u32>();
+                for n in 0..GLOBAL {
+                    gd = gd.max((fs.global[n] - st.global[n] as f32 / qn.s_global).abs());
+                }
+                if fs.bits2 == st.bits2 {
+                    same2 += 1;
+                    let hd = (head(qn, &net, &st) - net.head(&b, &fs.global)).abs() * 600.0;
+                    hd_same = hd_same.max(hd);
+                }
+                diffs.push((head(qn, &net, &st) - net.evaluate_logit(&b)).abs() * 600.0);
+                let mut p = 0f32;
+                for s in 0..81 {
+                    p += net.psqt_board[s * PIECE_CODES + b.codes[s] as usize];
+                }
+                b.for_hand_rows(|r| p += net.psqt_hand[r]);
+                psq_diffs.push((p - st.psq as f32 / S_PSQT).abs() * 600.0);
+            }
+        }
+        diffs.sort_by(f32::total_cmp);
+        psq_diffs.sort_by(f32::total_cmp);
+        let q = |v: &[f32], f: f64| v[((v.len() - 1) as f64 * f) as usize];
+        println!(
+            "n {} 評価の差(cp) 中央 {:.4} 99% {:.4} 最大 {:.4} / 駒の点数の差(cp) 最大 {:.4}",
+            diffs.len(),
+            q(&diffs, 0.5),
+            q(&diffs, 0.99),
+            diffs[diffs.len() - 1],
+            psq_diffs[psq_diffs.len() - 1]
+        );
+        println!("|z| の分布 <1e-4,<1e-3,<1e-2,<0.1,<1,>=1 層1 {h1:?} 層2 {h2:?}");
+        println!(
+            "層1の違うビット {b1d} 層2の違うビット {b2d} 全体の差の最大 {gd} 層2が同じ局面 {same2} そのときの評価の差の最大 {hd_same}"
+        );
+    }
+
+    /// 表の値の幅を表示する（i16へ詰められるかの下調べ）。HMWR_RIPPLE_NET で網を渡す。
+    #[test]
+    #[ignore]
+    fn print_ranges() {
+        let path = std::env::var("HMWR_RIPPLE_NET").unwrap();
+        let net = RippleNet::load(&mut std::fs::File::open(path).unwrap())
+            .unwrap()
+            .prepare();
+        let qn = net.qnet.as_deref().unwrap();
+        let (sl, sg) = (
+            layer_scale(&[&net.t1, &net.t2, &net.tk, &net.c2]),
+            qn.s_global,
+        );
+        println!("刻み 層 {sl} 全体 {sg}");
+        let m = |v: &[f32], s: f32| {
+            v.iter()
+                .map(|x| (x * s).round().abs() as i64)
+                .max()
+                .unwrap_or(0)
+        };
+        println!(
+            "t1 {} t2 {} c2 {} tk {} readout {} hand {} ksq {} g0 {}",
+            m(&net.t1, sl),
+            m(&net.t2, sl),
+            m(&net.c2, sl),
+            m(&net.tk, sl),
+            m(&net.readout, sg),
+            m(&net.hand, sg),
+            m(&net.ksq, sg),
+            m(&net.g0, sg)
+        );
     }
 }

@@ -204,33 +204,37 @@ impl RippleBoard {
 
     /// 升sの利きの枠12個の中身（利かせている駒の番号。0は「なし」）。
     #[inline]
-    #[allow(clippy::needless_range_loop)]
     pub fn effect_slots(&self, s: usize) -> [u8; SLOTS] {
+        std::array::from_fn(|k| self.slot_code(s, k))
+    }
+
+    /// 升sの利きの枠kの中身。0〜7は方向、8〜11は桂。
+    #[inline]
+    pub fn slot_code(&self, s: usize, k: usize) -> u8 {
         let g = geo();
-        let mut out = [0u8; SLOTS];
-        for d in 0..8 {
-            // 方向dに最初に見える駒。その駒から s への向きは d の逆
-            for (i, &cur) in g.rays[s][d][..g.ray_len[s][d] as usize].iter().enumerate() {
+        if k < 8 {
+            // 方向kに最初に見える駒。その駒から s への向きは k の逆
+            let len = g.ray_len[s][k] as usize;
+            for (i, &cur) in g.rays[s][k][..len].iter().enumerate() {
                 let code = self.codes[cur as usize];
                 if code == 0 {
                     continue;
                 }
-                if g.attacks[code as usize][d][usize::from(i > 0)] {
-                    out[d] = code;
-                }
-                break;
+                return if g.attacks[code as usize][k][usize::from(i > 0)] {
+                    code
+                } else {
+                    0
+                };
+            }
+            0
+        } else {
+            let a = g.knights[s][k - 8];
+            if a < 81 && self.codes[a as usize] == g.knight_code[k - 8] {
+                g.knight_code[k - 8]
+            } else {
+                0
             }
         }
-        for k in 0..4 {
-            let a = g.knights[s][k];
-            if a < 81 {
-                let code = self.codes[a as usize];
-                if code == g.knight_code[k] {
-                    out[8 + k] = code;
-                }
-            }
-        }
-        out
     }
 
     /// 升sに足す層1の行。足りない枠は `L1_PAD` で埋める。
@@ -312,22 +316,24 @@ impl RippleBoard {
 }
 
 /// 盤の形だけで決まる表。最初の呼び出しで作る。
-struct Geo {
+pub(crate) struct Geo {
     /// [升][方向] 隣の升（81は盤の外）
-    neigh: [[u8; 8]; 81],
+    pub(crate) neigh: [[u8; 8]; 81],
     /// [升][方向] その方向の升を近い順に
-    rays: [[[u8; 8]; 8]; 81],
-    ray_len: [[u8; 8]; 81],
+    pub(crate) rays: [[[u8; 8]; 8]; 81],
+    pub(crate) ray_len: [[u8; 8]; 81],
     /// [升][桂の枠] 桂のいる升（81は盤の外）
     knights: [[u8; 4]; 81],
+    /// [桂のいる升][桂の枠] その桂が狙う升（81は盤の外）。`knights` の逆引き
+    pub(crate) knight_targets: [[u8; 4]; 81],
     knight_code: [u8; 4],
     /// [駒の番号][方向][距離が1か2以上か] 方向dの先にいる駒が、元の升へ利くか
     attacks: [[[bool; 2]; 8]; 30],
     /// [升][玉の升] 区分
-    region: [[u8; 81]; 81],
+    pub(crate) region: [[u8; 81]; 81],
 }
 
-fn geo() -> &'static Geo {
+pub(crate) fn geo() -> &'static Geo {
     static G: std::sync::OnceLock<Box<Geo>> = std::sync::OnceLock::new();
     G.get_or_init(|| {
         let mut g = Box::new(Geo {
@@ -335,6 +341,7 @@ fn geo() -> &'static Geo {
             rays: [[[0; 8]; 8]; 81],
             ray_len: [[0; 8]; 81],
             knights: [[81; 4]; 81],
+            knight_targets: [[81; 4]; 81],
             knight_code: [0; 4],
             attacks: [[[false; 2]; 8]; 30],
             region: [[0; 81]; 81],
@@ -356,6 +363,7 @@ fn geo() -> &'static Geo {
             for (k, &(df, dr, _)) in KNIGHT_SLOTS.iter().enumerate() {
                 if let Some(a) = offset(s, df, dr) {
                     g.knights[s][k] = a as u8;
+                    g.knight_targets[a][k] = s as u8;
                 }
             }
             for k in 0..81 {

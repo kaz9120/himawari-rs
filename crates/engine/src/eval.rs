@@ -27,12 +27,28 @@ pub enum Evaluator {
 pub struct RippleEval {
     net: Arc<RippleNet>,
     st: Option<Box<crate::ripple::incr::IncState>>,
+    /// 探索の進め戻しに合わせて直す盤の要約。`new_search` で作る
+    tracker: Option<Box<crate::ripple::incr::Tracker>>,
 }
 
 impl Evaluator {
     pub fn ripple(net: Arc<RippleNet>) -> Evaluator {
-        Evaluator::Ripple(RippleEval { net, st: None })
+        Evaluator::Ripple(RippleEval {
+            net,
+            st: None,
+            tracker: None,
+        })
     }
+}
+
+/// 波紋ネットが読む盤の要約を局面から作る。
+fn ripple_board<B: EvalBoard + ?Sized>(pos: &B) -> RippleBoard {
+    RippleBoard::build(
+        |s| pos.piece_on(s),
+        |c, pt| pos.hand_count(c, pt),
+        |c| pos.king(c),
+        pos.side_to_move(),
+    )
 }
 
 /// 差分計算を使わず毎回全部を計算し直すか（速さの比較用、環境変数 HMWR_RIPPLE_FULL）。
@@ -77,11 +93,20 @@ impl Evaluator {
         })
     }
 
-    pub fn new_search<B: EvalBoard + ?Sized>(&mut self, _pos: &B) {
+    pub fn new_search<B: EvalBoard + ?Sized>(&mut self, pos: &B) {
         match self {
             Evaluator::Material(m) => m.depth = 0,
             Evaluator::Nnue(n) => n.state.reset(),
-            Evaluator::Ripple(_) => {}
+            Evaluator::Ripple(r) => {
+                let b = ripple_board(pos);
+                match &mut r.tracker {
+                    Some(t) => {
+                        t.cur = b;
+                        t.touched = crate::ripple::incr::SqSet::ALL;
+                    }
+                    t => *t = Some(Box::new(crate::ripple::incr::Tracker::new(b))),
+                }
+            }
         }
     }
 
@@ -89,7 +114,11 @@ impl Evaluator {
         match self {
             Evaluator::Material(m) => m.depth += 1,
             Evaluator::Nnue(n) => n.state.push(pos),
-            Evaluator::Ripple(_) => {}
+            Evaluator::Ripple(r) => {
+                if let Some(t) = &mut r.tracker {
+                    t.push(&pos.dirty());
+                }
+            }
         }
     }
 
@@ -100,7 +129,11 @@ impl Evaluator {
                 debug_assert!(m.depth >= 0, "push/popの対応が壊れている");
             }
             Evaluator::Nnue(n) => n.state.pop(),
-            Evaluator::Ripple(_) => {}
+            Evaluator::Ripple(r) => {
+                if let Some(t) = &mut r.tracker {
+                    t.pop();
+                }
+            }
         }
     }
 
@@ -118,21 +151,22 @@ impl Evaluator {
             }
             Evaluator::Nnue(n) => n.state.evaluate(&n.net, pos),
             Evaluator::Ripple(r) => {
-                let b = RippleBoard::build(
-                    |s| pos.piece_on(s),
-                    |c, pt| pos.hand_count(c, pt),
-                    |c| pos.king(c),
-                    pos.side_to_move(),
-                );
                 let net = &r.net;
                 let Some(qn) = net.qnet.as_deref().filter(|_| !net.is_relaxed()) else {
-                    return net.evaluate(&b).clamp(-20000, 20000);
+                    return net.evaluate(&ripple_board(pos)).clamp(-20000, 20000);
                 };
                 use crate::ripple::incr;
+                let tr = r
+                    .tracker
+                    .get_or_insert_with(|| Box::new(incr::Tracker::new(ripple_board(pos))));
+                debug_assert!(tr.cur == ripple_board(pos), "盤の要約が局面とずれた");
                 match &mut r.st {
-                    Some(st) if !ripple_force_full() => incr::update(qn, net.depth(), st, &b),
-                    st => *st = Some(Box::new(incr::full(qn, net.depth(), &b))),
+                    Some(st) if !ripple_force_full() => {
+                        incr::update_from(qn, net.depth(), st, &tr.cur, tr.touched)
+                    }
+                    st => *st = Some(Box::new(incr::full(qn, net.depth(), &tr.cur))),
                 }
+                tr.touched = incr::SqSet::default();
                 let v = incr::head(qn, net, r.st.as_ref().unwrap()) * crate::ripple::SIGMOID_SCALE;
                 (v.round() as i32).clamp(-20000, 20000)
             }
