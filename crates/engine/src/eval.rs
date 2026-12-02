@@ -20,8 +20,25 @@ const TEMPO: Value = 20;
 pub enum Evaluator {
     Material(MaterialEval),
     Nnue(NnueEval),
-    /// 波紋ネット（実験中）。全部を計算し直すので遅い。ノード数固定の対局で質を測る用
-    Ripple(Arc<RippleNet>),
+    /// 波紋ネット（実験中）。前回評価した局面との差で直す（2値の網）。連続値の網は全計算
+    Ripple(RippleEval),
+}
+
+pub struct RippleEval {
+    net: Arc<RippleNet>,
+    st: Option<Box<crate::ripple::incr::IncState>>,
+}
+
+impl Evaluator {
+    pub fn ripple(net: Arc<RippleNet>) -> Evaluator {
+        Evaluator::Ripple(RippleEval { net, st: None })
+    }
+}
+
+/// 差分計算を使わず毎回全部を計算し直すか（速さの比較用、環境変数 HMWR_RIPPLE_FULL）。
+fn ripple_force_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HMWR_RIPPLE_FULL").is_some())
 }
 
 /// 読み込んだ波紋ネット。USIのEvalFileが波紋ネットなら、NNUEの代わりにここへ置く。
@@ -100,14 +117,25 @@ impl Evaluator {
                 v + TEMPO
             }
             Evaluator::Nnue(n) => n.state.evaluate(&n.net, pos),
-            Evaluator::Ripple(net) => {
+            Evaluator::Ripple(r) => {
                 let b = RippleBoard::build(
                     |s| pos.piece_on(s),
                     |c, pt| pos.hand_count(c, pt),
                     |c| pos.king(c),
                     pos.side_to_move(),
                 );
-                net.evaluate(&b).clamp(-20000, 20000)
+                let net = &r.net;
+                let Some(qn) = net.qnet.as_deref().filter(|_| !net.is_relaxed()) else {
+                    return net.evaluate(&b).clamp(-20000, 20000);
+                };
+                use crate::ripple::incr;
+                match &mut r.st {
+                    Some(st) if !ripple_force_full() => incr::update(qn, net.depth(), st, &b),
+                    st => *st = Some(Box::new(incr::full(qn, net.depth(), &b))),
+                }
+                let g = incr::global_f32(r.st.as_ref().unwrap());
+                let v = net.head(&b, &g) * crate::ripple::SIGMOID_SCALE;
+                (v.round() as i32).clamp(-20000, 20000)
             }
         }
     }

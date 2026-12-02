@@ -414,7 +414,7 @@ fn spawn_worker(
                     let evaluator = match &net {
                         Some(n) => Evaluator::nnue(Arc::clone(n)),
                         None => match crate::eval::ripple_net() {
-                            Some(r) => Evaluator::Ripple(r),
+                            Some(r) => Evaluator::ripple(r),
                             None => Evaluator::material(),
                         },
                     };

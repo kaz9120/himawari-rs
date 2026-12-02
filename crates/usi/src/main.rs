@@ -807,7 +807,15 @@ fn main() {
                     (None, None) => {}
                 }
             }
-            "quit" => break,
+            "quit" => {
+                if himawari_engine::ripple::incr::stats_enabled() {
+                    print_line(&format!(
+                        "info string {}",
+                        himawari_engine::ripple::incr::report()
+                    ));
+                }
+                break;
+            }
             _ => {}
         }
     }

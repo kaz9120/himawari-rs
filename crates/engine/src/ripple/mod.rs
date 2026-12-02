@@ -8,6 +8,7 @@
 //! 計算は浮動小数で行い、学習側の順方向と小数点以下まで一致させる。
 
 pub mod features;
+pub mod incr;
 
 use std::io::{Read, Write};
 
@@ -69,6 +70,8 @@ pub struct RippleNet {
     /// 層2の表を4ビットずつ前もって足したもの [9][8][16][BITS]。`prepare` で作る。
     /// 空なら1ビットずつ足す
     pub t2n: Vec<f32>,
+    /// 整数へ丸めた表（差分計算用）。`prepare` で作る
+    pub qnet: Option<Box<incr::QNet>>,
 }
 
 /// 評価1回の内訳。計測用。
@@ -128,6 +131,7 @@ impl RippleNet {
             }
         }
         self.t2n = t;
+        self.qnet = Some(Box::new(incr::QNet::new(&self)));
         self
     }
 
@@ -504,6 +508,7 @@ impl RippleNet {
             psqt_hand: next(),
             lineage,
             t2n: Vec::new(),
+            qnet: None,
         }
         .prepare())
     }
@@ -600,6 +605,7 @@ impl RippleNet {
             psqt_hand,
             lineage: "random".into(),
             t2n: Vec::new(),
+            qnet: None,
         }
     }
 }

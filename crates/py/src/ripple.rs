@@ -230,6 +230,7 @@ pub fn ripple_save(
         psqt_hand,
         lineage: lineage.to_string(),
         t2n: Vec::new(),
+        qnet: None,
     };
     let mut buf = Vec::new();
     net.save(&mut buf)
