@@ -10,7 +10,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::features::*;
-use super::{BITS, GLOBAL, GROUP_BITS, GROUPS, RippleBoard, RippleNet};
+use super::{BITS, GLOBAL, GROUP_BITS, GROUPS, H1, H2, RippleBoard, RippleNet};
+use himawari_core::Color;
 
 /// 升の層の表の刻み（1.0 を何にするか）。
 const S_LAYER: f32 = 1024.0;
@@ -28,6 +29,9 @@ pub struct QNet {
     hand: Vec<i32>,
     ksq: Vec<i32>,
     g0: Vec<i32>,
+    /// 後段の重みを転置したもの（出力を内側に回してベクトル化する）
+    w1t: Vec<[f32; H1]>,
+    w2t: Vec<[f32; H2]>,
 }
 
 fn q(v: &[f32], s: f32) -> Vec<i32> {
@@ -63,6 +67,12 @@ impl QNet {
             hand: q(&net.hand, S_GLOBAL),
             ksq: q(&net.ksq, S_GLOBAL),
             g0: q(&net.g0, S_GLOBAL),
+            w1t: (0..GLOBAL)
+                .map(|i| std::array::from_fn(|o| net.w1[o * GLOBAL + i]))
+                .collect(),
+            w2t: (0..H1)
+                .map(|i| std::array::from_fn(|o| net.w2[o * H1 + i]))
+                .collect(),
         }
     }
 }
@@ -431,6 +441,57 @@ pub fn update(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard) {
             .fetch_add(u64::from(king_moved), Ordering::Relaxed);
     }
     st.board = b.clone();
+}
+
+/// 後段と駒の点数の近道。`RippleNet::head` と同じ値を、転置した重みで速く計算する
+/// （足す順が違うので、浮動小数の丸めのぶんだけずれうる）。
+#[allow(clippy::needless_range_loop)]
+pub fn head(qn: &QNet, net: &RippleNet, st: &IncState) -> f32 {
+    let b = &st.board;
+    let half = GLOBAL / 2;
+    let (first, second) = if b.stm == Color::Black {
+        (0, half)
+    } else {
+        (half, 0)
+    };
+    let mut h1: [f32; H1] = net.b1[..H1].try_into().unwrap();
+    for i in 0..GLOBAL {
+        let src = if i < half {
+            first + i
+        } else {
+            second + i - half
+        };
+        let x = (st.global[src] as f32 / S_GLOBAL).clamp(0.0, 1.0);
+        if x == 0.0 {
+            continue;
+        }
+        let w = &qn.w1t[i];
+        for o in 0..H1 {
+            h1[o] += w[o] * x;
+        }
+    }
+    let mut h2: [f32; H2] = net.b2[..H2].try_into().unwrap();
+    for i in 0..H1 {
+        let x = h1[i].clamp(0.0, 1.0);
+        let w = &qn.w2t[i];
+        for o in 0..H2 {
+            h2[o] += w[o] * x;
+        }
+    }
+    let mut out = net.bo;
+    for o in 0..H2 {
+        out += net.wo[o] * h2[o].clamp(0.0, 1.0);
+    }
+    let mut p = 0f32;
+    for s in 0..81 {
+        p += net.psqt_board[s * PIECE_CODES + b.codes[s] as usize];
+    }
+    b.for_hand_rows(|r| p += net.psqt_hand[r]);
+    if b.stm == Color::Black {
+        out + p
+    } else {
+        out - p
+    }
 }
 
 /// 全体の合計を浮動小数へ戻す（後段へ渡す）。

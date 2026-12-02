@@ -773,3 +773,35 @@ mod search_board_tests {
         assert!(checked > 1000);
     }
 }
+
+#[cfg(test)]
+mod sparse_net {
+    use super::*;
+
+    /// 立つビットをまばらにした乱数の網を書き出す（速さの見積もり用）。
+    /// `HMWR_RIPPLE_SPARSE_OUT=<パス> HMWR_RIPPLE_SPARSE_SHIFT=<ずらす量>` で走らせる。
+    #[test]
+    #[ignore]
+    fn write_sparse_random_net() {
+        let path = std::env::var("HMWR_RIPPLE_SPARSE_OUT").unwrap();
+        let shift: f32 = std::env::var("HMWR_RIPPLE_SPARSE_SHIFT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut net = RippleNet::random_symmetric(5, 2);
+        // 自分の升の行は1升に必ず1行足されるので、そこから引くと層1のしきい値が上がる
+        for s in 0..81 {
+            for c in 0..PIECE_CODES {
+                let o = (L1_SELF + s * PIECE_CODES + c) * BITS;
+                for n in 0..BITS {
+                    net.t1[o + n] -= shift;
+                }
+            }
+        }
+        for x in net.c2.iter_mut() {
+            *x -= shift;
+        }
+        let mut f = std::fs::File::create(path).unwrap();
+        net.save(&mut f).unwrap();
+    }
+}

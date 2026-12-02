@@ -133,8 +133,7 @@ impl Evaluator {
                     Some(st) if !ripple_force_full() => incr::update(qn, net.depth(), st, &b),
                     st => *st = Some(Box::new(incr::full(qn, net.depth(), &b))),
                 }
-                let g = incr::global_f32(r.st.as_ref().unwrap());
-                let v = net.head(&b, &g) * crate::ripple::SIGMOID_SCALE;
+                let v = incr::head(qn, net, r.st.as_ref().unwrap()) * crate::ripple::SIGMOID_SCALE;
                 (v.round() as i32).clamp(-20000, 20000)
             }
         }

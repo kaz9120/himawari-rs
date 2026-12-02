@@ -203,31 +203,29 @@ impl RippleBoard {
     }
 
     /// 升sの利きの枠12個の中身（利かせている駒の番号。0は「なし」）。
+    #[inline]
+    #[allow(clippy::needless_range_loop)]
     pub fn effect_slots(&self, s: usize) -> [u8; SLOTS] {
+        let g = geo();
         let mut out = [0u8; SLOTS];
-        for (d, &(df, dr)) in DIRS.iter().enumerate() {
-            // 方向dに最初に見える駒。その駒から s への向きは (−df, −dr)
-            let mut cur = s;
-            let mut dist = 0u8;
-            while let Some(next) = offset(cur, df, dr) {
-                dist += 1;
-                cur = next;
-                let code = self.codes[cur];
+        for d in 0..8 {
+            // 方向dに最初に見える駒。その駒から s への向きは d の逆
+            for (i, &cur) in g.rays[s][d][..g.ray_len[s][d] as usize].iter().enumerate() {
+                let code = self.codes[cur as usize];
                 if code == 0 {
                     continue;
                 }
-                if let Some((c, pt)) = code_piece(code)
-                    && attacks_along(c, pt, -df, -dr, dist)
-                {
+                if g.attacks[code as usize][d][usize::from(i > 0)] {
                     out[d] = code;
                 }
                 break;
             }
         }
-        for (k, &(df, dr, c)) in KNIGHT_SLOTS.iter().enumerate() {
-            if let Some(a) = offset(s, df, dr) {
-                let code = self.codes[a];
-                if code_piece(code) == Some((c, PieceType::KNIGHT)) {
+        for k in 0..4 {
+            let a = g.knights[s][k];
+            if a < 81 {
+                let code = self.codes[a as usize];
+                if code == g.knight_code[k] {
                     out[8 + k] = code;
                 }
             }
@@ -236,10 +234,18 @@ impl RippleBoard {
     }
 
     /// 升sに足す層1の行。足りない枠は `L1_PAD` で埋める。
+    #[inline]
+    #[allow(clippy::needless_range_loop)]
     pub fn l1_rows(&self, s: usize, out: &mut [u16; L1_PER_SQ]) {
+        let g = geo();
         out.fill(L1_PAD);
-        for (d, &(df, dr)) in DIRS.iter().enumerate() {
-            let code = offset(s, df, dr).map_or(OFF_BOARD, |a| self.codes[a]);
+        for d in 0..8 {
+            let a = g.neigh[s][d];
+            let code = if a < 81 {
+                self.codes[a as usize]
+            } else {
+                OFF_BOARD
+            };
             out[d] = (L1_NEIGHBOR + d * 30 + code as usize) as u16;
         }
         out[8] = (L1_SELF + s * PIECE_CODES + self.codes[s] as usize) as u16;
@@ -266,6 +272,21 @@ impl RippleBoard {
         out
     }
 
+    /// 立っている持ち駒の行ごとに `f` を呼ぶ（割り当てなし）。
+    #[inline]
+    pub fn for_hand_rows(&self, mut f: impl FnMut(usize)) {
+        for c in 0..2 {
+            let mut base = c * HAND_PER_COLOR;
+            for (k, &max) in HAND_MAX.iter().enumerate() {
+                let n = (self.hands[c][k] as usize).min(max);
+                for i in 0..n {
+                    f(base + i);
+                }
+                base += max;
+            }
+        }
+    }
+
     /// 立っている持ち駒の行。「何枚目か」の行を、持っている枚数ぶん全部立てる。
     pub fn hand_rows(&self, out: &mut Vec<u16>) {
         for c in 0..2 {
@@ -290,8 +311,78 @@ impl RippleBoard {
     }
 }
 
+/// 盤の形だけで決まる表。最初の呼び出しで作る。
+struct Geo {
+    /// [升][方向] 隣の升（81は盤の外）
+    neigh: [[u8; 8]; 81],
+    /// [升][方向] その方向の升を近い順に
+    rays: [[[u8; 8]; 8]; 81],
+    ray_len: [[u8; 8]; 81],
+    /// [升][桂の枠] 桂のいる升（81は盤の外）
+    knights: [[u8; 4]; 81],
+    knight_code: [u8; 4],
+    /// [駒の番号][方向][距離が1か2以上か] 方向dの先にいる駒が、元の升へ利くか
+    attacks: [[[bool; 2]; 8]; 30],
+    /// [升][玉の升] 区分
+    region: [[u8; 81]; 81],
+}
+
+fn geo() -> &'static Geo {
+    static G: std::sync::OnceLock<Box<Geo>> = std::sync::OnceLock::new();
+    G.get_or_init(|| {
+        let mut g = Box::new(Geo {
+            neigh: [[81; 8]; 81],
+            rays: [[[0; 8]; 8]; 81],
+            ray_len: [[0; 8]; 81],
+            knights: [[81; 4]; 81],
+            knight_code: [0; 4],
+            attacks: [[[false; 2]; 8]; 30],
+            region: [[0; 81]; 81],
+        });
+        for s in 0..81 {
+            for (d, &(df, dr)) in DIRS.iter().enumerate() {
+                if let Some(a) = offset(s, df, dr) {
+                    g.neigh[s][d] = a as u8;
+                }
+                let mut cur = s;
+                let mut n = 0;
+                while let Some(next) = offset(cur, df, dr) {
+                    g.rays[s][d][n] = next as u8;
+                    n += 1;
+                    cur = next;
+                }
+                g.ray_len[s][d] = n as u8;
+            }
+            for (k, &(df, dr, _)) in KNIGHT_SLOTS.iter().enumerate() {
+                if let Some(a) = offset(s, df, dr) {
+                    g.knights[s][k] = a as u8;
+                }
+            }
+            for k in 0..81 {
+                g.region[s][k] = king_region_slow(s, k) as u8;
+            }
+        }
+        for (k, &(_, _, c)) in KNIGHT_SLOTS.iter().enumerate() {
+            g.knight_code[k] = piece_code(Piece::new(c, PieceType::KNIGHT));
+        }
+        for code in 1..29u8 {
+            let (c, pt) = code_piece(code).unwrap();
+            for (d, &(df, dr)) in DIRS.iter().enumerate() {
+                g.attacks[code as usize][d][0] = attacks_along(c, pt, -df, -dr, 1);
+                g.attacks[code as usize][d][1] = attacks_along(c, pt, -df, -dr, 2);
+            }
+        }
+        g
+    })
+}
+
 /// 玉kから見た升sの区分（0〜32）。
+#[inline]
 pub fn king_region(s: usize, k: usize) -> usize {
+    geo().region[s][k] as usize
+}
+
+fn king_region_slow(s: usize, k: usize) -> usize {
     let dx = (s / 9) as i32 - (k / 9) as i32;
     let dy = (s % 9) as i32 - (k % 9) as i32;
     if dx.abs() <= 2 && dy.abs() <= 2 {
