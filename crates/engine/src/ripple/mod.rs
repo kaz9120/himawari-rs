@@ -598,3 +598,63 @@ mod bench {
         );
     }
 }
+
+#[cfg(test)]
+mod search_board_tests {
+    use super::*;
+    use crate::nnue_acc::EvalBoard;
+    use himawari_core::{MoveList, Position, generate_legal};
+
+    fn board_of<B: EvalBoard + ?Sized>(pos: &B) -> RippleBoard {
+        RippleBoard::build(
+            |s| pos.piece_on(s),
+            |c, pt| pos.hand_count(c, pt),
+            |c| pos.king(c),
+            pos.side_to_move(),
+        )
+    }
+
+    /// 探索の盤から作る入力が、coreの局面から作る入力と一致する（乱数の手順で進め戻す）。
+    #[test]
+    fn search_board_matches_core_position() {
+        let mut st = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let mut checked = 0;
+        for _ in 0..40 {
+            let mut pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
+            let mut sb = crate::board::SearchBoard::new(pos.clone());
+            let mut stack = Vec::new();
+            for _ in 0..120 {
+                assert_eq!(
+                    board_of(&sb),
+                    RippleBoard::from_position(&pos),
+                    "{}",
+                    pos.to_sfen()
+                );
+                checked += 1;
+                let mut list = MoveList::default();
+                generate_legal(&pos, true, &mut list);
+                if list.is_empty() {
+                    break;
+                }
+                // ときどき1手戻す
+                if !stack.is_empty() && rnd() % 5 == 0 {
+                    let m = stack.pop().unwrap();
+                    pos.undo_move(m);
+                    sb.undo_move(m);
+                    continue;
+                }
+                let m = list.as_slice()[(rnd() % list.len() as u64) as usize];
+                pos.do_move(m);
+                sb.do_move(m);
+                stack.push(m);
+            }
+        }
+        assert!(checked > 1000);
+    }
+}

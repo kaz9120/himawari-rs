@@ -85,7 +85,12 @@ def main():
     p.add_argument("--warmup-steps", type=int, default=100)
     p.add_argument("--lambda", type=float, default=0.7, dest="lambda_")
     p.add_argument("--layers", type=int, default=2)
-    p.add_argument("--act", default="binary", choices=("binary", "relaxed"))
+    p.add_argument("--act", default="binary", choices=("binary", "relaxed", "anneal"))
+    p.add_argument("--anneal-end", type=float, default=0.8,
+                   help="anneal で連続値を使う区間（総ステップに対する割合）。後は2値")
+    p.add_argument("--anneal-kmax", type=float, default=64.0)
+    p.add_argument("--readout", default="bits", choices=("bits", "table"),
+                   help="bits=段階1（ビットごとの行）、table=段階2（256通りの行）")
     p.add_argument("--change-coef", type=float, default=0.0,
                    help="1手で反転するビットの数（層1＋層2）に掛ける係数")
     p.add_argument("--sparse-coef", type=float, default=0.0)
@@ -98,6 +103,7 @@ def main():
     p.add_argument("--log-file", default="")
     p.add_argument("--checkpoint", default="", help="最良の検証損失のstate_dictの置き場")
     p.add_argument("--resume", default="")
+    p.add_argument("--init", default="", help="重みの初期値にするチェックポイント（形の合う表だけ読む）")
     args = p.parse_args()
 
     torch.manual_seed(args.seed)
@@ -112,10 +118,16 @@ def main():
     if args.max_steps:
         total = min(total, args.max_steps)
 
-    model = RippleModel(layers=args.layers, act=args.act).to(device)
+    model = RippleModel(layers=args.layers, act=args.act, readout=args.readout).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.peak_lr)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: lr_lambda(s, args.warmup_steps, total, args.min_lr, args.peak_lr))
+    if args.init:
+        sd = torch.load(args.init, map_location=device)["model"]
+        own = model.state_dict()
+        sd = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
+        model.load_state_dict(sd, strict=False)
+        print(f"初期値: {args.init}（{len(sd)}個の表）", file=sys.stderr, flush=True)
     step = 0
     best = float("inf")
     if args.resume:
@@ -129,7 +141,7 @@ def main():
         train.epoch = step // len(train)
 
     print(f"学習 {train.n}局面 × {args.epochs}周 total_steps={total}、"
-          f"層{args.layers} {args.act} change={args.change_coef} sparse={args.sparse_coef}",
+          f"層{args.layers} {args.act} {args.readout} change={args.change_coef} sparse={args.sparse_coef}",
           file=sys.stderr, flush=True)
     log = open(args.log_file, "a") if args.log_file else None
     if log and not args.resume:
@@ -144,6 +156,10 @@ def main():
             if d is None:
                 continue
             b = to_device(d, device)
+            if args.act == "anneal":
+                frac = step / max(total, 1)
+                model.anneal_k = (args.anneal_kmax ** min(frac / args.anneal_end, 1.0)
+                                  if frac < args.anneal_end else None)
             tb = model.tables()
             out, (z1, s1, z2, s2) = model(b, tb, return_states=True)
             loss = F.binary_cross_entropy_with_logits(out, b["target"])
@@ -208,7 +224,7 @@ def main():
 
     v = validate(model, valid, device)
     print(f"最終 valid {v:.5f}（最良 {min(best, v):.5f}）", file=sys.stderr, flush=True)
-    model.export(args.out, f"ripple layers={args.layers} act={args.act} name={args.name} "
+    model.export(args.out, f"ripple layers={args.layers} act={args.act} readout={args.readout} name={args.name} "
                            f"data={args.data} n={train.n} step={step} valid={v:.5f}")
     print(f"書き出し: {args.out}", file=sys.stderr, flush=True)
 

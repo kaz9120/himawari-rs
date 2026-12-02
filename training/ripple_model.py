@@ -65,14 +65,21 @@ class _BinarySTE(torch.autograd.Function):
 
 
 class RippleModel(nn.Module):
-    def __init__(self, layers=2, act="binary"):
+    def __init__(self, layers=2, act="binary", readout="bits"):
         super().__init__()
         if layers not in (1, 2):
             raise ValueError("layers は1か2")
-        if act not in ("binary", "relaxed"):
-            raise ValueError("act は binary か relaxed")
+        if act not in ("binary", "relaxed", "anneal"):
+            raise ValueError("act は binary か relaxed か anneal")
+        if readout not in ("bits", "table"):
+            raise ValueError("readout は bits か table")
         self.layers = layers
         self.act = act
+        # anneal: clamp(k·z + 0.5, 0, 1)。kを学習の進みで上げ、Noneなら2値（STE）
+        self.anneal_k = 1.0 if act == "anneal" else None
+        # table: 段階2。256通りの行を自由に持つ。行 = ビットごとの行の和 + 残差。
+        # 残差は直接学習し、ビットへの勾配はビットごとの行（段階1）から取る
+        self.readout = readout
         for name in ("l1_flip", "king_flip", "hand_flip", "ksq_flip"):
             self.register_buffer(name, torch.from_numpy(np.asarray(_T[name], dtype=np.int64)),
                                  persistent=False)
@@ -86,6 +93,8 @@ class RippleModel(nn.Module):
         self.tk = nn.Parameter(torch.empty(KING_ROWS, HALF).uniform_(-0.1, 0.1))
         # 読み出しの段階1（ビットごとの行）[81, 32, 64]
         self.u = nn.Parameter(torch.empty(81, BITS, GHALF).uniform_(-0.05, 0.05))
+        if readout == "table":
+            self.resid = nn.Parameter(torch.zeros(81, GROUPS, 256, GHALF))
         self.hand = nn.Parameter(torch.zeros(HAND_ROWS, GHALF))
         self.ksq = nn.Parameter(torch.zeros(KSQ_ROWS, GHALF))
         self.g0 = nn.Parameter(torch.full((GHALF,), 0.0))
@@ -122,12 +131,19 @@ class RippleModel(nn.Module):
         g0 = torch.cat([self.g0, self.g0])
         pb = self.psqt_b - self.psqt_b[self.psqt_flip]
         ph = self._pad((self.psqt_h - self.psqt_h[self.hand_flip]).unsqueeze(1)).squeeze(1)
-        return dict(t1=t1, w2=w2, c2=c2, tk=tk, u=u, hand=hand, ksq=ksq, g0=g0, pb=pb, ph=ph)
+        tb = dict(t1=t1, w2=w2, c2=c2, tk=tk, u=u, hand=hand, ksq=ksq, g0=g0, pb=pb, ph=ph)
+        if self.readout == "table":
+            # [s][j][v][n+64] = resid[80-s][(j+2)%4][v][n]
+            r2 = self.resid.flip(0).roll(-2, dims=1)
+            tb["resid"] = torch.cat([self.resid, r2], dim=3).view(81 * GROUPS * 256, GLOBAL)
+        return tb
 
     def activate(self, z):
-        if self.act == "binary":
-            return _BinarySTE.apply(z)
-        return z.clamp(0.0, 1.0)
+        if self.act == "relaxed":
+            return z.clamp(0.0, 1.0)
+        if self.act == "anneal" and self.anneal_k is not None and self.training:
+            return (self.anneal_k * z + 0.5).clamp(0.0, 1.0)
+        return _BinarySTE.apply(z)
 
     def states(self, tb, l1, kr):
         """升の層の状態を返す。l1: [B,81,21]、kr: [B,81,2]（long）。"""
@@ -149,6 +165,11 @@ class RippleModel(nn.Module):
         b = s2.shape[0]
         g = s2.reshape(b, 81 * BITS) @ tb["u"].reshape(81 * BITS, GLOBAL)
         g = g + tb["g0"]
+        if self.readout == "table":
+            bits = (s2.detach() > 0.5).view(b, 81, GROUPS, 8).long()
+            v = (bits << torch.arange(8, device=s2.device)).sum(3)  # [B,81,4]
+            idx = (torch.arange(81 * GROUPS, device=s2.device).view(81, GROUPS) * 256 + v)
+            g = g + F.embedding_bag(idx.view(b, -1), tb["resid"], mode="sum")
         g = g + F.embedding_bag(hand, tb["hand"], mode="sum", padding_idx=HAND_ROWS)
         g = g + F.embedding_bag(ksq, tb["ksq"], mode="sum", padding_idx=KSQ_ROWS)
         white = (stm == 1).unsqueeze(1)
@@ -180,6 +201,8 @@ class RippleModel(nn.Module):
         bitsv = ((v.unsqueeze(1) >> torch.arange(8)) & 1).float()  # [256, 8]
         u = tb["u"].view(81, GROUPS, 8, GLOBAL)
         readout = torch.einsum("vi,sjin->sjvn", bitsv, u)
+        if self.readout == "table":
+            readout = readout + tb["resid"].view(81, GROUPS, 256, GLOBAL)
         himawari.ripple_save(
             path, lineage, self.layers,
             tb["t1"][:L1_ROWS].flatten().tolist(),
