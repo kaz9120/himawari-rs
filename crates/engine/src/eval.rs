@@ -198,7 +198,30 @@ mod ripple_tests {
     /// 評価を飛ばす深さ、null move、探索の根の作り直しを含む。
     #[test]
     fn ripple_evaluator_matches_full_on_search_board() {
-        let net = Arc::new(RippleNet::random_symmetric(3, 2).prepare());
+        for bit_rows in [false, true] {
+            let mut net = RippleNet::random_symmetric(3, 2);
+            if bit_rows {
+                // 読み出しをビットごとの行の和にする（`--readout bits` で学習した網の形）
+                for sj in 0..81 * crate::ripple::GROUPS {
+                    let o = sj * 256 * crate::ripple::GLOBAL;
+                    for v in 0..256usize {
+                        if v.count_ones() == 1 {
+                            continue;
+                        }
+                        for n in 0..crate::ripple::GLOBAL {
+                            net.readout[o + v * crate::ripple::GLOBAL + n] = (0..8)
+                                .filter(|i| v >> i & 1 == 1)
+                                .map(|i| net.readout[o + (1 << i) * crate::ripple::GLOBAL + n])
+                                .sum();
+                        }
+                    }
+                }
+            }
+            check_evaluator(Arc::new(net.prepare()));
+        }
+    }
+
+    fn check_evaluator(net: Arc<RippleNet>) {
         let qn = net.qnet.as_deref().unwrap();
         let mut ev = Evaluator::ripple(net.clone());
         let mut seed = 0x5DEECE66Du64;

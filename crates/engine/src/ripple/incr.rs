@@ -37,7 +37,12 @@ pub struct QNet {
     t2n: Vec<i32>, // [9][8][16][BITS]（全計算だけで使う）
     c2: Vec<i32>,  // [81][BITS]
     tk: Vec<i32>,  // [KING_ROWS][BITS]
+    /// 読み出し表 [81][GROUPS][256][GLOBAL]。`readout_bits` があるときは空
     readout: Vec<i16>,
+    /// 読み出しがビットごとの行の和になっている網（`--readout bits` で学習した網）の、
+    /// ビットごとの行 [81][BITS][GLOBAL]。層2のビットが1つ反転するたびに1行だけ足し引きする。
+    /// 21MB の表を引かずに済み、表はキャッシュに載る
+    readout_bits: Option<Vec<i16>>,
     hand: Vec<i32>,
     ksq: Vec<i32>,
     g0: Vec<i32>,
@@ -75,6 +80,42 @@ fn i16_scale(tables: &[&[f32]]) -> Option<f32> {
     None
 }
 
+/// 読み出し表がビットごとの行の和（`R[s][j][v] = Σ_i bit_i(v) × R[s][j][1<<i]`）なら、
+/// ビットごとの行 [81][BITS][GLOBAL] を返す。浮動小数の丸めのぶん（1e-4）までのずれは許す。
+fn readout_bit_rows(readout: &[f32]) -> Option<Vec<f32>> {
+    let row = |s: usize, j: usize, v: usize| {
+        let o = ((s * GROUPS + j) * 256 + v) * GLOBAL;
+        &readout[o..o + GLOBAL]
+    };
+    let mut out = Vec::with_capacity(81 * BITS * GLOBAL);
+    for s in 0..81 {
+        for j in 0..GROUPS {
+            for i in 0..GROUP_BITS {
+                out.extend_from_slice(row(s, j, 1 << i));
+            }
+        }
+    }
+    for s in 0..81 {
+        for j in 0..GROUPS {
+            for v in 0..256 {
+                let r = row(s, j, v);
+                for n in 0..GLOBAL {
+                    let mut sum = 0f32;
+                    for i in 0..GROUP_BITS {
+                        if v >> i & 1 == 1 {
+                            sum += out[((s * BITS) + j * GROUP_BITS + i) * GLOBAL + n];
+                        }
+                    }
+                    if (r[n] - sum).abs() > 1e-4 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// 升の層の刻み。層2の和は c2・玉の行2本・表2の行 9×32 本の和なので、行の最大値の
 /// 300倍が i32 に収まる最大の2のべき乗（上限 2^24）にする。
 fn layer_scale(tables: &[&[f32]]) -> f32 {
@@ -94,7 +135,11 @@ impl QNet {
     /// 表が i16 に収まらない網では None（呼び手は浮動小数の全計算へ戻る）。
     pub fn new(net: &RippleNet) -> Option<QNet> {
         let s_layer = layer_scale(&[&net.t1, &net.t2, &net.tk, &net.c2]);
-        let s_global = i16_scale(&[&net.readout])?;
+        let bit_rows = readout_bit_rows(&net.readout);
+        let s_global = match &bit_rows {
+            Some(r) => i16_scale(&[r])?,
+            None => i16_scale(&[&net.readout])?,
+        };
         let (sl, sg) = (s_layer, s_global);
         let t2 = q32(&net.t2, sl);
         let mut t2n = vec![0i32; 9 * 8 * 16 * BITS];
@@ -120,7 +165,15 @@ impl QNet {
             t2n,
             c2: q32(&net.c2, sl),
             tk: q32(&net.tk, sl),
-            readout: q16(&net.readout, sg)?,
+            readout: if bit_rows.is_some() {
+                Vec::new()
+            } else {
+                q16(&net.readout, sg)?
+            },
+            readout_bits: match &bit_rows {
+                Some(r) => Some(q16(r, sg)?),
+                None => None,
+            },
             hand: q32(&net.hand, sg),
             ksq: q32(&net.ksq, sg),
             g0: q32(&net.g0, sg),
@@ -195,7 +248,7 @@ pub struct IncState {
     /// 駒のある升（81ビット）
     occ: u128,
     /// 読み出し表の行の付け替えを集める作業場所（中身は評価ごとに捨てる）
-    changes: Vec<GroupChange>,
+    rows: RowList,
 }
 
 /// 計測の数（設計書 第11章）。全スレッドの合計。
@@ -260,6 +313,12 @@ fn tk_row(qn: &QNet, r: usize) -> &[i32] {
 }
 
 #[inline(always)]
+fn readout_bit_row(rb: &[i16], s: usize, k: usize) -> &[i16] {
+    let o = (s * BITS + k) * GLOBAL;
+    &rb[o..o + GLOBAL]
+}
+
+#[inline(always)]
 fn readout_row(qn: &QNet, s: usize, j: usize, v: usize) -> &[i16] {
     let o = ((s * GROUPS + j) * 256 + v) * GLOBAL;
     &qn.readout[o..o + GLOBAL]
@@ -321,7 +380,7 @@ pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
         global: [0; GLOBAL],
         psq: 0,
         occ: occupancy(b),
-        changes: Vec::with_capacity(81 * GROUPS),
+        rows: RowList::default(),
     };
     for s in 0..81 {
         st.z1[s] = l1_sum(qn, b, s);
@@ -361,9 +420,18 @@ pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
     }
     st.global.copy_from_slice(&qn.g0);
     for s in 0..81 {
-        for j in 0..GROUPS {
-            let v = ((st.bits2[s] >> (j * GROUP_BITS)) & 0xff) as usize;
-            add_row(&mut st.global, readout_row(qn, s, j, v));
+        if let Some(rb) = &qn.readout_bits {
+            let mut m = st.bits2[s];
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                add_row(&mut st.global, readout_bit_row(rb, s, k));
+            }
+        } else {
+            for j in 0..GROUPS {
+                let v = ((st.bits2[s] >> (j * GROUP_BITS)) & 0xff) as usize;
+                add_row(&mut st.global, readout_row(qn, s, j, v));
+            }
         }
         st.psq += qn.psqt_board[s * PIECE_CODES + b.codes[s] as usize];
     }
@@ -526,13 +594,28 @@ pub fn update(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard) {
     update_from(qn, layers, st, b, SqSet::ALL);
 }
 
-/// 読み出し表の行の付け替え1件。
-#[derive(Clone, Copy, Default)]
-struct GroupChange {
-    s: u8,
-    j: u8,
-    old: u8,
-    new: u8,
+/// 全体の合計へ足す行と引く行（読み出しの表の中の位置）。評価ごとに使い回す作業場所。
+#[derive(Clone, Default)]
+struct RowList {
+    add: Vec<u32>,
+    sub: Vec<u32>,
+}
+
+/// 全体の合計へ行をまとめて足し引きする。合計を32本ずつレジスタに置いたまま全部の行を
+/// 足し、書き戻すのは1回で済ませる（行ごとに128本の合計を読み書きすると、それが律速になる）。
+#[inline(always)]
+fn apply_rows(acc: &mut [i32; GLOBAL], table: &[i16], rows: &RowList) {
+    const C: usize = 32;
+    for c in 0..GLOBAL / C {
+        let mut a: [i32; C] = acc[c * C..(c + 1) * C].try_into().unwrap();
+        for &o in &rows.add {
+            add_row(&mut a, &table[o as usize + c * C..o as usize + (c + 1) * C]);
+        }
+        for &o in &rows.sub {
+            sub_row(&mut a, &table[o as usize + c * C..o as usize + (c + 1) * C]);
+        }
+        acc[c * C..(c + 1) * C].copy_from_slice(&a);
+    }
 }
 
 /// 層1の触った升を2値化し直し、反転したビットを見ている層2の升（多くて9升）へ伝える。
@@ -653,9 +736,9 @@ fn king_delta(
     }
 }
 
-/// 層2の状態を2値化し直し、変わった部分状態ごとに読み出し表の古い行を引き新しい行を足す。
-/// 変わった部分状態を先に集め、読み出し表の行を先読みしてから足し引きする。
-/// 2値化し直した升の数と、付け替えた部分状態の数を返す。
+/// 層2の状態を2値化し直し、全体の合計を直す。読み出しがビットごとの行の和なら反転した
+/// ビットごとに1行、そうでなければ変わった部分状態ごとに古い行と新しい行を足し引きする。
+/// 2値化し直した升の数と、付け替えた行の組の数を返す。
 #[inline]
 fn readout_delta(
     qn: &QNet,
@@ -664,9 +747,11 @@ fn readout_delta(
     jr: &mut Journal,
     l2_mark: SqSet,
 ) -> (u64, u64) {
-    let mut changes = std::mem::take(&mut st.changes);
-    changes.clear();
+    let mut rows = std::mem::take(&mut st.rows);
+    rows.add.clear();
+    rows.sub.clear();
     let mut l2_squares = 0u64;
+    let mut changes = 0u64;
     for s in l2_mark.iter() {
         l2_squares += 1;
         let nb = if layers >= 2 {
@@ -678,41 +763,48 @@ fn readout_delta(
         if diff == 0 {
             continue;
         }
-        for j in 0..GROUPS {
-            if (diff >> (j * GROUP_BITS)) & 0xff == 0 {
-                continue;
-            }
-            let ch = GroupChange {
-                s: s as u8,
-                j: j as u8,
-                old: (st.bits2[s] >> (j * GROUP_BITS)) as u8,
-                new: (nb >> (j * GROUP_BITS)) as u8,
-            };
-            for v in [ch.old, ch.new] {
-                let row = readout_row(qn, s, j, v as usize);
-                for off in (0..GLOBAL).step_by(64) {
-                    crate::prefetch::line(row[off..].as_ptr());
+        if qn.readout_bits.is_some() {
+            // ビットごとの行: 反転した層2のビットごとに1行だけ足し引きする
+            let mut m = diff;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let o = ((s * BITS + k) * GLOBAL) as u32;
+                if nb >> k & 1 == 1 {
+                    rows.add.push(o);
+                } else {
+                    rows.sub.push(o);
                 }
+                changes += 1;
             }
-            changes.push(ch);
+        } else {
+            // 部分状態ごとの表: 古い行を引き新しい行を足す。表は大きいので先読みする
+            for j in 0..GROUPS {
+                if (diff >> (j * GROUP_BITS)) & 0xff == 0 {
+                    continue;
+                }
+                let old = ((st.bits2[s] >> (j * GROUP_BITS)) & 0xff) as usize;
+                let new = ((nb >> (j * GROUP_BITS)) & 0xff) as usize;
+                for (v, list) in [(old, &mut rows.sub), (new, &mut rows.add)] {
+                    let o = ((s * GROUPS + j) * 256 + v) * GLOBAL;
+                    for off in (0..GLOBAL).step_by(64) {
+                        crate::prefetch::line(qn.readout[o + off..].as_ptr());
+                    }
+                    list.push(o as u32);
+                }
+                changes += 1;
+            }
         }
         jr.z2(st, s);
         st.bits2[s] = nb;
     }
-    if !changes.is_empty() {
+    if changes > 0 {
         jr.global(st);
+        let table = qn.readout_bits.as_deref().unwrap_or(&qn.readout);
+        apply_rows(&mut st.global, table, &rows);
     }
-    for ch in &changes {
-        let (s, j) = (ch.s as usize, ch.j as usize);
-        swap_row(
-            &mut st.global,
-            readout_row(qn, s, j, ch.old as usize),
-            readout_row(qn, s, j, ch.new as usize),
-        );
-    }
-    let groups = changes.len() as u64;
-    st.changes = changes;
-    (l2_squares, groups)
+    st.rows = rows;
+    (l2_squares, changes)
 }
 
 /// 持ち駒と玉の升の行。持ち駒は枚数の変わった駒種の「何枚目か」の行だけ足し引きする。
@@ -1233,11 +1325,37 @@ mod tests {
 
     /// 乱数の手順で進め戻しながら、深さごとの積み上げで差分を計算し、全計算と一致させる。
     /// 評価を飛ばす深さ、null move・駒打ち・駒取り・成り・玉の移動、根の作り直しを含む。
+    /// 読み出し表をビットごとの行の和に作り直す（`--readout bits` で学習した網と同じ形）。
+    fn make_bit_additive(net: &mut RippleNet) {
+        for s in 0..81 {
+            for j in 0..GROUPS {
+                let o = (s * GROUPS + j) * 256 * GLOBAL;
+                for v in 0..256usize {
+                    for n in 0..GLOBAL {
+                        let mut sum = 0f32;
+                        for i in 0..GROUP_BITS {
+                            if v >> i & 1 == 1 {
+                                sum += net.readout[o + (1 << i) * GLOBAL + n];
+                            }
+                        }
+                        if v.count_ones() != 1 {
+                            net.readout[o + v * GLOBAL + n] = sum;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn incremental_matches_full() {
-        for layers in [1, 2] {
-            let net = RippleNet::random_symmetric(11, layers);
+        for (layers, bit_rows) in [(1, false), (2, false), (2, true)] {
+            let mut net = RippleNet::random_symmetric(11, layers);
+            if bit_rows {
+                make_bit_additive(&mut net);
+            }
             let qn = QNet::new(&net).unwrap();
+            assert_eq!(qn.readout_bits.is_some(), bit_rows);
             let mut rng = Rng(0x9E3779B97F4A7C15);
             let mut checked = 0;
             let mut worst = 0f32;
@@ -1445,7 +1563,10 @@ mod range_probe {
             layer_scale(&[&net.t1, &net.t2, &net.tk, &net.c2]),
             qn.s_global,
         );
-        println!("刻み 層 {sl} 全体 {sg}");
+        println!(
+            "刻み 層 {sl} 全体 {sg} ビットごとの読み出し {}",
+            qn.readout_bits.is_some()
+        );
         let m = |v: &[f32], s: f32| {
             v.iter()
                 .map(|x| (x * s).round().abs() as i64)
