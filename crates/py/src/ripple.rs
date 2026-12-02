@@ -256,6 +256,9 @@ pub fn ripple_evaluate_records(
             let pos =
                 unpack(&rec.sfen, rec.game_ply).map_err(pyo3::exceptions::PyValueError::new_err)?;
             let b = RippleBoard::from_position(&pos);
+            if net.is_relaxed() {
+                return Ok((net.evaluate_logit(&b), 0, 0));
+            }
             let st = net.compute(&b);
             let on1 = st.bits1.iter().map(|x| x.count_ones()).sum();
             let on2 = st.bits2.iter().map(|x| x.count_ones()).sum();

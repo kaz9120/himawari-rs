@@ -204,7 +204,8 @@ class RippleModel(nn.Module):
         if self.readout == "table":
             readout = readout + tb["resid"].view(81, GROUPS, 256, GLOBAL)
         himawari.ripple_save(
-            path, lineage, self.layers,
+            # 連続値の網は層の数に印（16）を足す。推論側は2値化せずに計算する
+            path, lineage, self.layers + (16 if self.act == "relaxed" else 0),
             tb["t1"][:L1_ROWS].flatten().tolist(),
             t2.flatten().tolist(),
             tb["c2"].flatten().tolist(),

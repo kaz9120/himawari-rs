@@ -32,12 +32,9 @@ pub const SIGMOID_SCALE: f32 = 600.0;
 
 const MAGIC: &[u8; 8] = b"HMWRRIP1";
 
-/// 状態の作り方。学習側の変種と対応する。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activation {
-    /// 合計が正なら1、そうでなければ0（基準構成）
-    Binary,
-}
+/// `layers` にこの値を足したネットは、状態を2値化せず clamp(z, 0, 1) にする（学習側の
+/// relaxed）。差分更新できない統制で、網の形の上限をノード数固定の対局で測るためだけに使う
+pub const RELAXED_FLAG: usize = 16;
 
 /// 波紋ネットの重み。対称性の結び方は学習側で展開済みで、ここでは全行を持つ。
 pub struct RippleNet {
@@ -134,6 +131,114 @@ impl RippleNet {
         self
     }
 
+    /// 層の数（2値か連続値かの印を除く）。
+    pub fn depth(&self) -> usize {
+        self.layers % RELAXED_FLAG
+    }
+
+    pub fn is_relaxed(&self) -> bool {
+        self.layers >= RELAXED_FLAG
+    }
+
+    /// 連続値の網の全体の合計。読み出しはビットごとの行 U[s][k] = R[s][j][1<<i] で引く
+    /// （段階1の表は R[s][j][0] = 0）。遅い。
+    #[allow(clippy::needless_range_loop)]
+    pub fn compute_relaxed(&self, b: &RippleBoard) -> [f32; GLOBAL] {
+        let mut x1 = vec![0f32; 81 * BITS];
+        let mut rows = [0u16; L1_PER_SQ];
+        for s in 0..81 {
+            b.l1_rows(s, &mut rows);
+            let mut a = [0f32; BITS];
+            for &r in &rows {
+                if r == L1_PAD {
+                    continue;
+                }
+                let o = r as usize * BITS;
+                for n in 0..BITS {
+                    a[n] += self.t1[o + n];
+                }
+            }
+            for n in 0..BITS {
+                x1[s * BITS + n] = a[n].clamp(0.0, 1.0);
+            }
+        }
+        let x2 = if self.depth() >= 2 {
+            let mut x2 = vec![0f32; 81 * BITS];
+            for s in 0..81 {
+                let mut a = [0f32; BITS];
+                a.copy_from_slice(&self.c2[s * BITS..(s + 1) * BITS]);
+                for kr in b.king_rows(s) {
+                    if (kr as usize) < KING_ROWS {
+                        for n in 0..BITS {
+                            a[n] += self.tk[kr as usize * BITS + n];
+                        }
+                    }
+                }
+                let (f, r) = ((s / 9) as i32, (s % 9) as i32);
+                for df in -1..=1 {
+                    for dr in -1..=1 {
+                        let (nf, nr) = (f + df, r + dr);
+                        if !(0..9).contains(&nf) || !(0..9).contains(&nr) {
+                            continue;
+                        }
+                        let src = (nf * 9 + nr) as usize;
+                        let d = ((df + 1) * 3 + (dr + 1)) as usize;
+                        for k in 0..BITS {
+                            let x = x1[src * BITS + k];
+                            if x == 0.0 {
+                                continue;
+                            }
+                            let w: &[f32; BITS] = self.t2
+                                [(k * 9 + d) * BITS..(k * 9 + d + 1) * BITS]
+                                .try_into()
+                                .unwrap();
+                            for n in 0..BITS {
+                                a[n] += x * w[n];
+                            }
+                        }
+                    }
+                }
+                for n in 0..BITS {
+                    x2[s * BITS + n] = a[n].clamp(0.0, 1.0);
+                }
+            }
+            x2
+        } else {
+            x1
+        };
+        let mut global = [0f32; GLOBAL];
+        global.copy_from_slice(&self.g0);
+        for s in 0..81 {
+            for k in 0..BITS {
+                let x = x2[s * BITS + k];
+                if x == 0.0 {
+                    continue;
+                }
+                let (j, i) = (k / GROUP_BITS, k % GROUP_BITS);
+                let off = ((s * GROUPS + j) * 256 + (1 << i)) * GLOBAL;
+                let w: &[f32; GLOBAL] = self.readout[off..off + GLOBAL].try_into().unwrap();
+                for n in 0..GLOBAL {
+                    global[n] += x * w[n];
+                }
+            }
+        }
+        let mut hrows = Vec::with_capacity(40);
+        b.hand_rows(&mut hrows);
+        for &r in &hrows {
+            for n in 0..GLOBAL {
+                global[n] += self.hand[r as usize * GLOBAL + n];
+            }
+        }
+        for r in b.ksq_rows() {
+            if (r as usize) < KSQ_ROWS {
+                for n in 0..GLOBAL {
+                    global[n] += self.ksq[r as usize * GLOBAL + n];
+                }
+            }
+        }
+        global
+    }
+
     /// 全部を計算し直して状態を作る。
     pub fn compute(&self, b: &RippleBoard) -> RippleState {
         let mut z1 = vec![0f32; 81 * BITS];
@@ -159,7 +264,7 @@ impl RippleNet {
 
         let mut z2 = vec![0f32; 81 * BITS];
         let mut bits2 = [0u32; 81];
-        if self.layers >= 2 {
+        if self.depth() >= 2 {
             for s in 0..81 {
                 let acc = &mut z2[s * BITS..(s + 1) * BITS];
                 acc.copy_from_slice(&self.c2[s * BITS..(s + 1) * BITS]);
@@ -293,6 +398,10 @@ impl RippleNet {
 
     /// 手番から見た評価値（ロジット×600）。
     pub fn evaluate_logit(&self, b: &RippleBoard) -> f32 {
+        if self.is_relaxed() {
+            let g = self.compute_relaxed(b);
+            return self.head(b, &g);
+        }
         let st = self.compute(b);
         self.head(b, &st.global)
     }
