@@ -211,7 +211,12 @@ impl RippleBoard {
     /// 升sの利きの枠kの中身。0〜7は方向、8〜11は桂。
     #[inline]
     pub fn slot_code(&self, s: usize, k: usize) -> u8 {
-        let g = geo();
+        self.slot_code_in(geo(), s, k)
+    }
+
+    /// `slot_code` の、幾何の表を呼び手から受け取る版。
+    #[inline(always)]
+    pub(crate) fn slot_code_in(&self, g: &Geo, s: usize, k: usize) -> u8 {
         if k < 8 {
             // 方向kに最初に見える駒。その駒から s への向きは k の逆
             let len = g.ray_len[s][k] as usize;
@@ -322,13 +327,15 @@ pub(crate) struct Geo {
     /// [升][方向] その方向の升を近い順に
     pub(crate) rays: [[[u8; 8]; 8]; 81],
     pub(crate) ray_len: [[u8; 8]; 81],
+    /// [升][方向] その方向の升の集合（81ビット）
+    pub(crate) ray_bb: [[u128; 8]; 81],
     /// [升][桂の枠] 桂のいる升（81は盤の外）
     knights: [[u8; 4]; 81],
     /// [桂のいる升][桂の枠] その桂が狙う升（81は盤の外）。`knights` の逆引き
     pub(crate) knight_targets: [[u8; 4]; 81],
     knight_code: [u8; 4],
     /// [駒の番号][方向][距離が1か2以上か] 方向dの先にいる駒が、元の升へ利くか
-    attacks: [[[bool; 2]; 8]; 30],
+    pub(crate) attacks: [[[bool; 2]; 8]; 30],
     /// [升][玉の升] 区分
     pub(crate) region: [[u8; 81]; 81],
 }
@@ -340,6 +347,7 @@ pub(crate) fn geo() -> &'static Geo {
             neigh: [[81; 8]; 81],
             rays: [[[0; 8]; 8]; 81],
             ray_len: [[0; 8]; 81],
+            ray_bb: [[0; 8]; 81],
             knights: [[81; 4]; 81],
             knight_targets: [[81; 4]; 81],
             knight_code: [0; 4],
@@ -355,6 +363,7 @@ pub(crate) fn geo() -> &'static Geo {
                 let mut n = 0;
                 while let Some(next) = offset(cur, df, dr) {
                     g.rays[s][d][n] = next as u8;
+                    g.ray_bb[s][d] |= 1u128 << next;
                     n += 1;
                     cur = next;
                 }

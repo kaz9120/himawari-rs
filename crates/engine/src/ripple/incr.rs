@@ -193,6 +193,10 @@ pub struct IncState {
     pub global: [i32; GLOBAL],
     /// 駒の点数の近道（先手から見た値、刻み `S_PSQT`）
     psq: i32,
+    /// 駒のある升（81ビット）
+    occ: u128,
+    /// 読み出し表の行の付け替えを集める作業場所（中身は評価ごとに捨てる）
+    changes: Vec<GroupChange>,
 }
 
 /// 計測の数（設計書 第11章）。全スレッドの合計。
@@ -280,6 +284,24 @@ fn hand_row_range(c: usize, k: usize, n: u8) -> std::ops::Range<usize> {
     base..base + (n as usize).min(HAND_MAX[k])
 }
 
+fn occupancy(b: &RippleBoard) -> u128 {
+    let mut m = 0u128;
+    for (s, &c) in b.codes.iter().enumerate() {
+        m |= u128::from(c != 0) << s;
+    }
+    m
+}
+
+/// 集合 `bits`（方向dの線の上の升）のうち、線の根元に最も近い升。方向4〜7は升の番号が増える向き。
+#[inline(always)]
+fn nearest(bits: u128, d: usize) -> usize {
+    if d >= 4 {
+        bits.trailing_zeros() as usize
+    } else {
+        127 - bits.leading_zeros() as usize
+    }
+}
+
 /// 全部を計算し直す（整数）。
 pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
     let mut st = IncState {
@@ -291,6 +313,8 @@ pub fn full(qn: &QNet, layers: usize, b: &RippleBoard) -> IncState {
         bits2: [0; 81],
         global: [0; GLOBAL],
         psq: 0,
+        occ: occupancy(b),
+        changes: Vec::with_capacity(81 * GROUPS),
     };
     for s in 0..81 {
         st.z1[s] = l1_sum(qn, b, s);
@@ -393,17 +417,34 @@ impl SqSet {
 /// - cを通る8方向の線上の升の、cの側を向いた枠と、cを狙える桂の枠
 ///
 /// 線は両方の盤で駒がある升で止める。その先の升からは、手前の駒しか見えない。
+/// 利きの枠を1つ直す。新しい中身が覚えている中身と同じなら何もせず偽を返す。
+#[inline(always)]
+fn fix_slot(qn: &QNet, st: &mut IncState, t: usize, k: usize, nc: u8) -> bool {
+    let oc = st.slots[t][k];
+    if nc == oc {
+        return false;
+    }
+    st.slots[t][k] = nc;
+    let row = |code: u8| L1_EFFECT + k * PIECE_CODES + code as usize;
+    match (oc, nc) {
+        (0, _) => add_row(&mut st.z1[t], t1_row(qn, row(nc))),
+        (_, 0) => sub_row(&mut st.z1[t], t1_row(qn, row(oc))),
+        _ => swap_row(&mut st.z1[t], t1_row(qn, row(oc)), t1_row(qn, row(nc))),
+    }
+    true
+}
+
 fn l1_delta(
     qn: &QNet,
     st: &mut IncState,
     old: &RippleBoard,
     b: &RippleBoard,
     changed: SqSet,
+    occ_new: u128,
 ) -> SqSet {
     let g = geo();
     let mut touched = SqSet::default();
-    let mut slot_mask = [0u16; 81];
-    let mut recheck = SqSet::default();
+    let both = st.occ & occ_new;
     for c in changed.iter() {
         let (o, n) = (old.codes[c] as usize, b.codes[c] as usize);
         swap_row(
@@ -423,43 +464,47 @@ fn l1_delta(
                 );
                 touched.add(t);
             }
-            // 方向dの線上の升は、逆向き（7−d）の枠でcの側を見る
-            let len = g.ray_len[c][d] as usize;
-            for &t in &g.rays[c][d][..len] {
-                let t = t as usize;
-                slot_mask[t] |= 1 << (7 - d);
-                recheck.add(t);
-                if old.codes[t] != 0 && b.codes[t] != 0 {
-                    break;
+            // 方向dの線上の升は、逆向き（k = 7−d）の枠でcの側を見る。両方の盤で駒がある
+            // 最初の升までを直す。その先の升からは、手前の駒しか見えない
+            let ray = g.ray_bb[c][d];
+            let stop = both & ray;
+            let span = if stop == 0 {
+                ray
+            } else {
+                ray & !g.ray_bb[nearest(stop, d)][d]
+            };
+            let k = 7 - d;
+            let mut m = span;
+            while m != 0 {
+                let t = m.trailing_zeros() as usize;
+                m &= m - 1;
+                // tから方向kに最初に見える駒（新しい盤）
+                let seen = occ_new & g.ray_bb[t][k];
+                let nc = if seen == 0 {
+                    0
+                } else {
+                    let p = nearest(seen, k);
+                    let code = b.codes[p];
+                    let far = p != g.neigh[t][k] as usize;
+                    if g.attacks[code as usize][k][usize::from(far)] {
+                        code
+                    } else {
+                        0
+                    }
+                };
+                if fix_slot(qn, st, t, k, nc) {
+                    touched.add(t);
                 }
             }
         }
-        for k in 0..4 {
-            let t = g.knight_targets[c][k] as usize;
+        for kk in 0..4 {
+            let t = g.knight_targets[c][kk] as usize;
             if t < 81 {
-                slot_mask[t] |= 1 << (8 + k);
-                recheck.add(t);
+                let nc = b.slot_code_in(g, t, 8 + kk);
+                if fix_slot(qn, st, t, 8 + kk, nc) {
+                    touched.add(t);
+                }
             }
-        }
-    }
-    for t in recheck.iter() {
-        let mut m = slot_mask[t];
-        while m != 0 {
-            let k = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let nc = b.slot_code(t, k);
-            let oc = st.slots[t][k];
-            if nc == oc {
-                continue;
-            }
-            st.slots[t][k] = nc;
-            let row = |code: u8| L1_EFFECT + k * PIECE_CODES + code as usize;
-            match (oc, nc) {
-                (0, _) => add_row(&mut st.z1[t], t1_row(qn, row(nc))),
-                (_, 0) => sub_row(&mut st.z1[t], t1_row(qn, row(oc))),
-                _ => swap_row(&mut st.z1[t], t1_row(qn, row(oc)), t1_row(qn, row(nc))),
-            }
-            touched.add(t);
         }
     }
     touched
@@ -509,7 +554,12 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
     }
 
     // 層1: 変わった行だけ足し引きし、触った升を2値化し直す
-    let l1 = l1_delta(qn, st, old, b, changed);
+    let mut occ_new = st.occ;
+    for c in changed.iter() {
+        occ_new = occ_new & !(1u128 << c) | u128::from(b.codes[c] != 0) << c;
+    }
+    let l1 = l1_delta(qn, st, old, b, changed, occ_new);
+    st.occ = occ_new;
     let mut l2_mark = SqSet::default();
     let mut flips = 0u64;
     for s in l1.iter() {
@@ -601,8 +651,8 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
     }
 
     // 層2の状態。変わった部分状態を先に集め、読み出し表の行を先読みしてから足し引きする
-    let mut changes = [GroupChange::default(); 81 * GROUPS];
-    let mut nch = 0;
+    let mut changes = std::mem::take(&mut st.changes);
+    changes.clear();
     let mut l2_squares = 0u64;
     for s in l2_mark.iter() {
         l2_squares += 1;
@@ -631,12 +681,12 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
                     crate::prefetch::line(row[off..].as_ptr());
                 }
             }
-            changes[nch] = ch;
-            nch += 1;
+            changes.push(ch);
         }
         st.bits2[s] = nb;
     }
-    for ch in &changes[..nch] {
+    let nch = changes.len();
+    for ch in &changes {
         let (s, j) = (ch.s as usize, ch.j as usize);
         swap_row(
             &mut st.global,
@@ -644,6 +694,7 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             readout_row(qn, s, j, ch.new as usize),
         );
     }
+    st.changes = changes;
 
     // 持ち駒: 枚数の変わった駒種の「何枚目か」の行だけ足し引きする
     if old.hands != b.hands {
@@ -805,20 +856,17 @@ pub fn head(qn: &QNet, net: &RippleNet, st: &IncState) -> f32 {
     } else {
         (half, 0)
     };
+    let inv = 1.0 / qn.s_global;
+    let mut x = [0f32; GLOBAL];
+    for i in 0..half {
+        x[i] = (st.global[first + i] as f32 * inv).clamp(0.0, 1.0);
+        x[half + i] = (st.global[second + i] as f32 * inv).clamp(0.0, 1.0);
+    }
     let mut h1: [f32; H1] = net.b1[..H1].try_into().unwrap();
     for i in 0..GLOBAL {
-        let src = if i < half {
-            first + i
-        } else {
-            second + i - half
-        };
-        let x = (st.global[src] as f32 / qn.s_global).clamp(0.0, 1.0);
-        if x == 0.0 {
-            continue;
-        }
         let w = &qn.w1t[i];
         for o in 0..H1 {
-            h1[o] += w[o] * x;
+            h1[o] += w[o] * x[i];
         }
     }
     let mut h2: [f32; H2] = net.b2[..H2].try_into().unwrap();
@@ -848,6 +896,7 @@ mod tests {
 
     fn eq(a: &IncState, b: &IncState) -> bool {
         a.board == b.board
+            && a.occ == b.occ
             && a.z1 == b.z1
             && a.slots == b.slots
             && a.bits1 == b.bits1
