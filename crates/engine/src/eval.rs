@@ -20,24 +20,19 @@ const TEMPO: Value = 20;
 pub enum Evaluator {
     Material(MaterialEval),
     Nnue(NnueEval),
-    /// 波紋ネット（実験中）。前回評価した局面との差で直す（2値の網）。連続値の網は全計算
+    /// 波紋ネット（実験中）。2値の網は深さごとに差分で計算する。連続値の網は全計算
     Ripple(RippleEval),
 }
 
 pub struct RippleEval {
     net: Arc<RippleNet>,
-    st: Option<Box<crate::ripple::incr::IncState>>,
-    /// 探索の進め戻しに合わせて直す盤の要約。`new_search` で作る
-    tracker: Option<Box<crate::ripple::incr::Tracker>>,
+    /// 深さごとの盤と計算済みの状態。`new_search` で作る
+    stack: Option<Box<crate::ripple::incr::RippleStack>>,
 }
 
 impl Evaluator {
     pub fn ripple(net: Arc<RippleNet>) -> Evaluator {
-        Evaluator::Ripple(RippleEval {
-            net,
-            st: None,
-            tracker: None,
-        })
+        Evaluator::Ripple(RippleEval { net, stack: None })
     }
 }
 
@@ -99,12 +94,9 @@ impl Evaluator {
             Evaluator::Nnue(n) => n.state.reset(),
             Evaluator::Ripple(r) => {
                 let b = ripple_board(pos);
-                match &mut r.tracker {
-                    Some(t) => {
-                        t.cur = b;
-                        t.touched = crate::ripple::incr::SqSet::ALL;
-                    }
-                    t => *t = Some(Box::new(crate::ripple::incr::Tracker::new(b))),
+                match &mut r.stack {
+                    Some(t) => t.reset(b),
+                    t => *t = Some(Box::new(crate::ripple::incr::RippleStack::new(b))),
                 }
             }
         }
@@ -115,7 +107,7 @@ impl Evaluator {
             Evaluator::Material(m) => m.depth += 1,
             Evaluator::Nnue(n) => n.state.push(pos),
             Evaluator::Ripple(r) => {
-                if let Some(t) = &mut r.tracker {
+                if let Some(t) = &mut r.stack {
                     t.push(&pos.dirty());
                 }
             }
@@ -130,7 +122,7 @@ impl Evaluator {
             }
             Evaluator::Nnue(n) => n.state.pop(),
             Evaluator::Ripple(r) => {
-                if let Some(t) = &mut r.tracker {
+                if let Some(t) = &mut r.stack {
                     t.pop();
                 }
             }
@@ -156,18 +148,16 @@ impl Evaluator {
                     return net.evaluate(&ripple_board(pos)).clamp(-20000, 20000);
                 };
                 use crate::ripple::incr;
-                let tr = r
-                    .tracker
-                    .get_or_insert_with(|| Box::new(incr::Tracker::new(ripple_board(pos))));
-                debug_assert!(tr.cur == ripple_board(pos), "盤の要約が局面とずれた");
-                match &mut r.st {
-                    Some(st) if !ripple_force_full() => {
-                        incr::update_from(qn, net.depth(), st, &tr.cur, tr.touched)
-                    }
-                    st => *st = Some(Box::new(incr::full(qn, net.depth(), &tr.cur))),
-                }
-                tr.touched = incr::SqSet::default();
-                let v = incr::head(qn, net, r.st.as_ref().unwrap()) * crate::ripple::SIGMOID_SCALE;
+                let stack = r
+                    .stack
+                    .get_or_insert_with(|| Box::new(incr::RippleStack::new(ripple_board(pos))));
+                debug_assert!(*stack.board() == ripple_board(pos), "盤が局面とずれた");
+                let st = if ripple_force_full() {
+                    stack.evaluate_full(qn, net.depth())
+                } else {
+                    stack.evaluate(qn, net.depth())
+                };
+                let v = incr::head(qn, net, st) * crate::ripple::SIGMOID_SCALE;
                 (v.round() as i32).clamp(-20000, 20000)
             }
         }
@@ -194,5 +184,74 @@ mod tests {
         let mut ev = Evaluator::material();
         ev.new_search(&pos);
         assert!(ev.evaluate(&pos) > TEMPO);
+    }
+}
+
+#[cfg(test)]
+mod ripple_tests {
+    use super::*;
+    use crate::board::SearchBoard;
+    use crate::ripple::incr;
+    use himawari_core::MoveList;
+
+    /// 探索の盤で進め戻ししながら評価器を呼び、評価値が全計算から求めた値と一致する。
+    /// 評価を飛ばす深さ、null move、探索の根の作り直しを含む。
+    #[test]
+    fn ripple_evaluator_matches_full_on_search_board() {
+        let net = Arc::new(RippleNet::random_symmetric(3, 2).prepare());
+        let qn = net.qnet.as_deref().unwrap();
+        let mut ev = Evaluator::ripple(net.clone());
+        let mut seed = 0x5DEECE66Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut checked = 0;
+        for _ in 0..20 {
+            let mut sb =
+                SearchBoard::new(Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap());
+            ev.new_search(&sb);
+            let mut moves: Vec<Option<himawari_core::Move>> = Vec::new();
+            for _ in 0..150 {
+                let mut list = MoveList::default();
+                sb.generate_legal(true, &mut list);
+                if list.is_empty() {
+                    break;
+                }
+                if !moves.is_empty() && rnd().is_multiple_of(4) {
+                    ev.pop();
+                    match moves.pop().unwrap() {
+                        Some(m) => sb.undo_move(m),
+                        None => sb.undo_null_move(),
+                    }
+                } else if !sb.in_check() && rnd().is_multiple_of(16) {
+                    sb.do_null_move();
+                    ev.push(&sb);
+                    moves.push(None);
+                } else {
+                    let m = list.as_slice()[(rnd() % list.len() as u64) as usize];
+                    sb.do_move(m);
+                    ev.push(&sb);
+                    moves.push(Some(m));
+                }
+                if rnd().is_multiple_of(60) {
+                    ev.new_search(&sb);
+                    moves.clear();
+                }
+                if rnd().is_multiple_of(3) {
+                    continue;
+                }
+                let b = ripple_board(&sb);
+                let st = incr::full(qn, net.depth(), &b);
+                let want = ((incr::head(qn, &net, &st) * crate::ripple::SIGMOID_SCALE).round()
+                    as i32)
+                    .clamp(-20000, 20000);
+                assert_eq!(ev.evaluate(&sb), want);
+                checked += 1;
+            }
+        }
+        assert!(checked > 500, "{checked}");
     }
 }

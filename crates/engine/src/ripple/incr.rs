@@ -1,8 +1,8 @@
 //! 波紋ネットの差分計算（整数）。
 //!
-//! 設計書 第14章の「前回評価した局面との差で直す」方式で持つ。探索の進め戻しでは盤の要約
-//! （`Tracker`）だけを直し、駒が変わりうる升を覚えておく。評価のときに、その升のうち前回評価した
-//! 盤と駒が違う升から、変わった行だけを足し引きする。
+//! NNUEの遅延方式と同じく、探索の進め戻しでは深さごとに盤だけを積み、評価のときに計算済みの
+//! 深さから1手ずつ差分で進める（`RippleStack`）。手を戻すときは、その手で書き換えた値を
+//! 書き戻す（`Journal`）。1手の差分は、駒の変わった升から、変わった行だけを足し引きする。
 //!
 //! - 層1は、升ごとに利きの枠12個の中身を覚えておき、周り・自分・利きの枠のうち変わった行だけ直す
 //! - 反転した層1のビットは、見ている層2の升（多くて9升）の合計へ表2の行を足し引きする
@@ -10,9 +10,8 @@
 //! - 変わった層2の部分状態ごとに、読み出し表の古い行を引き新しい行を足す
 //! - 持ち駒・玉の升・駒の点数の近道も、変わった行だけ直す
 //!
-//! 評価済みの祖先から積み上げる方式（NNUEの遅延方式）にしないのは、探索で評価が呼ばれない局面
-//! （評価値のキャッシュに当たった局面など）が多く、評価済みの祖先が平均4〜7手前にあるためである。
-//! 前回評価した局面との進め戻しは平均3〜4回で、こちらのほうが近い。
+//! 評価1回あたりに進める手数は平均約1.25手で、前回評価した局面との差で直す方式
+//! （駒の変わった升が約3.8升、約2手ぶん）より少ない。
 //!
 //! 合計は整数で持つ。足し引きの順で結果が変わらないので、全計算（`full`）と1の位まで一致する。
 
@@ -202,6 +201,9 @@ pub struct IncState {
 /// 計測の数（設計書 第11章）。全スレッドの合計。
 pub struct Stats {
     pub evals: AtomicU64,
+    /// 1手ぶんの差分の回数（以下の数はこの回数あたりで表す）
+    pub steps: AtomicU64,
+    pub fwd: AtomicU64,
     pub changed: AtomicU64,
     pub l1_squares: AtomicU64,
     pub l1_flips: AtomicU64,
@@ -212,6 +214,8 @@ pub struct Stats {
 
 pub static STATS: Stats = Stats {
     evals: AtomicU64::new(0),
+    steps: AtomicU64::new(0),
+    fwd: AtomicU64::new(0),
     changed: AtomicU64::new(0),
     l1_squares: AtomicU64::new(0),
     l1_flips: AtomicU64::new(0),
@@ -226,13 +230,16 @@ pub fn stats_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("HMWR_RIPPLE_STATS").is_some())
 }
 
-/// 計測の数を1行にまとめる（評価1回あたりの平均）。
+/// 計測の数を1行にまとめる。fwd は評価1回あたり、ほかは1手ぶんの差分1回あたりの平均。
 pub fn report() -> String {
     let e = STATS.evals.load(Ordering::Relaxed).max(1) as f64;
-    let per = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / e;
+    let n = STATS.steps.load(Ordering::Relaxed).max(1) as f64;
+    let per = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / n;
     format!(
-        "ripple evals {} changed {:.2} l1_squares {:.1} l1_flips {:.1} l2_squares {:.1} l2_groups {:.1} king_moves {:.3}",
+        "ripple evals {} steps {} fwd {:.2} changed {:.2} l1_squares {:.1} l1_flips {:.1} l2_squares {:.1} l2_groups {:.1} king_moves {:.3}",
         e,
+        n,
+        STATS.fwd.load(Ordering::Relaxed) as f64 / e,
         per(&STATS.changed),
         per(&STATS.l1_squares),
         per(&STATS.l1_flips),
@@ -419,11 +426,12 @@ impl SqSet {
 /// 線は両方の盤で駒がある升で止める。その先の升からは、手前の駒しか見えない。
 /// 利きの枠を1つ直す。新しい中身が覚えている中身と同じなら何もせず偽を返す。
 #[inline(always)]
-fn fix_slot(qn: &QNet, st: &mut IncState, t: usize, k: usize, nc: u8) -> bool {
+fn fix_slot(qn: &QNet, st: &mut IncState, jr: &mut Journal, t: usize, k: usize, nc: u8) -> bool {
     let oc = st.slots[t][k];
     if nc == oc {
         return false;
     }
+    jr.z1(st, t);
     st.slots[t][k] = nc;
     let row = |code: u8| L1_EFFECT + k * PIECE_CODES + code as usize;
     match (oc, nc) {
@@ -437,6 +445,7 @@ fn fix_slot(qn: &QNet, st: &mut IncState, t: usize, k: usize, nc: u8) -> bool {
 fn l1_delta(
     qn: &QNet,
     st: &mut IncState,
+    jr: &mut Journal,
     old: &RippleBoard,
     b: &RippleBoard,
     changed: SqSet,
@@ -447,6 +456,7 @@ fn l1_delta(
     let both = st.occ & occ_new;
     for c in changed.iter() {
         let (o, n) = (old.codes[c] as usize, b.codes[c] as usize);
+        jr.z1(st, c);
         swap_row(
             &mut st.z1[c],
             t1_row(qn, L1_SELF + c * PIECE_CODES + o),
@@ -457,6 +467,7 @@ fn l1_delta(
             // 升tから方向dの隣がc。tはcから見て逆向き（7−d）の隣
             let t = g.neigh[c][7 - d] as usize;
             if t < 81 {
+                jr.z1(st, t);
                 swap_row(
                     &mut st.z1[t],
                     t1_row(qn, L1_NEIGHBOR + d * 30 + o),
@@ -492,7 +503,7 @@ fn l1_delta(
                         0
                     }
                 };
-                if fix_slot(qn, st, t, k, nc) {
+                if fix_slot(qn, st, jr, t, k, nc) {
                     touched.add(t);
                 }
             }
@@ -501,7 +512,7 @@ fn l1_delta(
             let t = g.knight_targets[c][kk] as usize;
             if t < 81 {
                 let nc = b.slot_code_in(g, t, 8 + kk);
-                if fix_slot(qn, st, t, 8 + kk, nc) {
+                if fix_slot(qn, st, jr, t, 8 + kk, nc) {
                     touched.add(t);
                 }
             }
@@ -527,7 +538,14 @@ struct GroupChange {
 /// 層1の触った升を2値化し直し、反転したビットを見ている層2の升（多くて9升）へ伝える。
 /// 層2の合計が変わりうる升を返す。層が1つなら、層1の状態が変わった升を返す。
 #[inline]
-fn propagate_l1(qn: &QNet, layers: usize, st: &mut IncState, l1: SqSet, flips: &mut u64) -> SqSet {
+fn propagate_l1(
+    qn: &QNet,
+    layers: usize,
+    st: &mut IncState,
+    jr: &mut Journal,
+    l1: SqSet,
+    flips: &mut u64,
+) -> SqSet {
     let mut l2_mark = SqSet::default();
     for s in l1.iter() {
         let nb = binarize(&st.z1[s]);
@@ -552,6 +570,7 @@ fn propagate_l1(qn: &QNet, layers: usize, st: &mut IncState, l1: SqSet, flips: &
                 }
                 let t = (tf * 9 + tr) as usize;
                 let d = ((df + 1) * 3 + (dr + 1)) as usize;
+                jr.z2(st, t);
                 let mut m = diff;
                 while m != 0 {
                     let k = m.trailing_zeros() as usize;
@@ -573,9 +592,11 @@ fn propagate_l1(qn: &QNet, layers: usize, st: &mut IncState, l1: SqSet, flips: &
 /// 層2の玉との位置関係の行。駒の変わった升と、玉が動いた色で区分の変わった升だけ直す。
 #[inline]
 #[allow(clippy::needless_range_loop)]
+#[allow(clippy::too_many_arguments)]
 fn king_delta(
     qn: &QNet,
     st: &mut IncState,
+    jr: &mut Journal,
     old: &RippleBoard,
     b: &RippleBoard,
     changed: SqSet,
@@ -583,6 +604,7 @@ fn king_delta(
     l2_mark: &mut SqSet,
 ) {
     for s in changed.iter() {
+        jr.z2(st, s);
         for c in 0..2 {
             let ro = king_row(c, old.codes[s], s, old.kings[c]);
             let rn = king_row(c, b.codes[s], s, b.kings[c]);
@@ -610,6 +632,7 @@ fn king_delta(
                 if region[s][k0] == region[s][k1] {
                     continue;
                 }
+                jr.z2(st, s);
                 let base = (c * PIECE_CODES + code as usize) * KING_REGIONS;
                 swap_row(
                     &mut st.z2[s],
@@ -617,6 +640,7 @@ fn king_delta(
                     tk_row(qn, base + region[s][k1] as usize),
                 );
             } else {
+                jr.z2(st, s);
                 if let Some(o) = king_row(c, code, s, k0 as u8) {
                     sub_row(&mut st.z2[s], tk_row(qn, o));
                 }
@@ -633,7 +657,13 @@ fn king_delta(
 /// 変わった部分状態を先に集め、読み出し表の行を先読みしてから足し引きする。
 /// 2値化し直した升の数と、付け替えた部分状態の数を返す。
 #[inline]
-fn readout_delta(qn: &QNet, layers: usize, st: &mut IncState, l2_mark: SqSet) -> (u64, u64) {
+fn readout_delta(
+    qn: &QNet,
+    layers: usize,
+    st: &mut IncState,
+    jr: &mut Journal,
+    l2_mark: SqSet,
+) -> (u64, u64) {
     let mut changes = std::mem::take(&mut st.changes);
     changes.clear();
     let mut l2_squares = 0u64;
@@ -666,7 +696,11 @@ fn readout_delta(qn: &QNet, layers: usize, st: &mut IncState, l2_mark: SqSet) ->
             }
             changes.push(ch);
         }
+        jr.z2(st, s);
         st.bits2[s] = nb;
+    }
+    if !changes.is_empty() {
+        jr.global(st);
     }
     for ch in &changes {
         let (s, j) = (ch.s as usize, ch.j as usize);
@@ -687,10 +721,14 @@ fn readout_delta(qn: &QNet, layers: usize, st: &mut IncState, l2_mark: SqSet) ->
 fn global_delta(
     qn: &QNet,
     st: &mut IncState,
+    jr: &mut Journal,
     old: &RippleBoard,
     b: &RippleBoard,
     king_moved: [bool; 2],
 ) {
+    if old.hands != b.hands || king_moved[0] || king_moved[1] {
+        jr.global(st);
+    }
     if old.hands != b.hands {
         for c in 0..2 {
             for k in 0..7 {
@@ -722,6 +760,18 @@ fn global_delta(
 
 /// 前回評価した状態 `st` を、盤 `b` の状態へ直す。駒が変わりうる升は `cand` に限る。
 pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard, cand: SqSet) {
+    update_j(qn, layers, st, &mut Journal::default(), b, cand);
+}
+
+/// `update_from` の、書き換える前の値を `jr` に残す版（`jr` が有効なとき）。
+fn update_j(
+    qn: &QNet,
+    layers: usize,
+    st: &mut IncState,
+    jr: &mut Journal,
+    b: &RippleBoard,
+    cand: SqSet,
+) {
     let stats = stats_enabled();
     let mut changed = SqSet::default();
     for s in cand.iter() {
@@ -736,7 +786,7 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
     if changed.is_empty() && !king_moved[0] && !king_moved[1] && st.board.hands == b.hands {
         st.board.stm = b.stm;
         if stats {
-            STATS.evals.fetch_add(1, Ordering::Relaxed);
+            STATS.steps.fetch_add(1, Ordering::Relaxed);
         }
         return;
     }
@@ -749,17 +799,17 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             - qn.psqt_board[c * PIECE_CODES + old.codes[c] as usize];
         occ_new = occ_new & !(1u128 << c) | u128::from(b.codes[c] != 0) << c;
     }
-    let l1 = l1_delta(qn, st, old, b, changed, occ_new);
+    let l1 = l1_delta(qn, st, jr, old, b, changed, occ_new);
     st.occ = occ_new;
     let mut flips = 0u64;
-    let mut l2_mark = propagate_l1(qn, layers, st, l1, &mut flips);
+    let mut l2_mark = propagate_l1(qn, layers, st, jr, l1, &mut flips);
     if layers >= 2 {
-        king_delta(qn, st, old, b, changed, king_moved, &mut l2_mark);
+        king_delta(qn, st, jr, old, b, changed, king_moved, &mut l2_mark);
     }
-    let (l2_squares, groups) = readout_delta(qn, layers, st, l2_mark);
-    global_delta(qn, st, old, b, king_moved);
+    let (l2_squares, groups) = readout_delta(qn, layers, st, jr, l2_mark);
+    global_delta(qn, st, jr, old, b, king_moved);
     if stats {
-        STATS.evals.fetch_add(1, Ordering::Relaxed);
+        STATS.steps.fetch_add(1, Ordering::Relaxed);
         STATS
             .changed
             .fetch_add(u64::from(changed.0.count_ones()), Ordering::Relaxed);
@@ -794,59 +844,193 @@ fn hand_index(pc: Piece) -> usize {
     HAND_INDEX[pc.piece_type().0 as usize] as usize
 }
 
-/// 探索の進め戻しに合わせて、盤の要約を直しておく。評価のときは、前回の評価から駒が
-/// 変わりうる升（`touched`）だけを比べればよい。
-pub struct Tracker {
-    pub cur: RippleBoard,
-    pub touched: SqSet,
-    undo: Vec<Undo>,
+/// 1手ぶんの書き換えの記録。手を戻すとき、書き換える前の値を書き戻す。
+#[derive(Clone, Copy)]
+struct L1Rec {
+    s: u8,
+    bits: u32,
+    slots: [u8; SLOTS],
+    z: [i32; BITS],
 }
 
 #[derive(Clone, Copy)]
-struct Undo {
-    /// 書き換えた升（81は無し）とその前の駒
-    sq: [u8; 2],
-    code: [u8; 2],
-    hands: [[u8; 7]; 2],
-    kings: [u8; 2],
+struct L2Rec {
+    s: u8,
+    bits: u32,
+    z: [i32; BITS],
 }
 
-impl Tracker {
-    pub fn new(b: RippleBoard) -> Tracker {
-        Tracker {
-            cur: b,
-            touched: SqSet::ALL,
-            undo: Vec::with_capacity(256),
+/// 1手ぶんの記録の始まりと、升ごとでない値。
+#[derive(Clone)]
+struct Mark {
+    l1: usize,
+    l2: usize,
+    /// 全体の合計を残したか
+    global: bool,
+    board: RippleBoard,
+    psq: i32,
+    occ: u128,
+}
+
+/// 書き換えの記録。`on` が偽なら何も残さない（全計算への合わせ込みやテストで使う）。
+#[derive(Default)]
+pub struct Journal {
+    on: bool,
+    l1: Vec<L1Rec>,
+    l2: Vec<L2Rec>,
+    globals: Vec<[i32; GLOBAL]>,
+    marks: Vec<Mark>,
+    /// この手で既に残した升
+    saved1: SqSet,
+    saved2: SqSet,
+}
+
+impl Journal {
+    fn begin(&mut self, st: &IncState) {
+        self.on = true;
+        self.saved1 = SqSet::default();
+        self.saved2 = SqSet::default();
+        self.marks.push(Mark {
+            l1: self.l1.len(),
+            l2: self.l2.len(),
+            global: false,
+            board: st.board.clone(),
+            psq: st.psq,
+            occ: st.occ,
+        });
+    }
+
+    /// 升sの層1を書き換える前に呼ぶ。
+    #[inline(always)]
+    fn z1(&mut self, st: &IncState, s: usize) {
+        if self.on && !self.saved1.has(s) {
+            self.saved1.add(s);
+            self.l1.push(L1Rec {
+                s: s as u8,
+                bits: st.bits1[s],
+                slots: st.slots[s],
+                z: st.z1[s],
+            });
         }
+    }
+
+    /// 升sの層2を書き換える前に呼ぶ。
+    #[inline(always)]
+    fn z2(&mut self, st: &IncState, s: usize) {
+        if self.on && !self.saved2.has(s) {
+            self.saved2.add(s);
+            self.l2.push(L2Rec {
+                s: s as u8,
+                bits: st.bits2[s],
+                z: st.z2[s],
+            });
+        }
+    }
+
+    /// 全体の合計を書き換える前に呼ぶ。
+    #[inline(always)]
+    fn global(&mut self, st: &IncState) {
+        if self.on {
+            let m = self.marks.last_mut().unwrap();
+            if !m.global {
+                m.global = true;
+                self.globals.push(st.global);
+            }
+        }
+    }
+
+    /// 最後の1手ぶんを書き戻す。
+    fn rollback(&mut self, st: &mut IncState) {
+        let m = self.marks.pop().unwrap();
+        for r in self.l1.drain(m.l1..) {
+            let s = r.s as usize;
+            st.bits1[s] = r.bits;
+            st.slots[s] = r.slots;
+            st.z1[s] = r.z;
+        }
+        for r in self.l2.drain(m.l2..) {
+            let s = r.s as usize;
+            st.bits2[s] = r.bits;
+            st.z2[s] = r.z;
+        }
+        if m.global {
+            st.global = self.globals.pop().unwrap();
+        }
+        st.board = m.board;
+        st.psq = m.psq;
+        st.occ = m.occ;
+    }
+
+    fn clear(&mut self) {
+        self.on = false;
+        self.l1.clear();
+        self.l2.clear();
+        self.globals.clear();
+        self.marks.clear();
+    }
+}
+
+/// 探索の深さごとの盤と、計算済みの状態。NNUEの遅延方式と同じく、進め戻しでは盤だけを
+/// 積み、評価のときに計算済みの深さから1手ずつ差分で進める。手を戻すときは、その手で
+/// 書き換えた値を書き戻す（表を引き直さない）。
+pub struct RippleStack {
+    /// [深さ] 盤。0は探索の根
+    boards: Vec<RippleBoard>,
+    /// [深さ] その手で駒が変わった升
+    cands: Vec<SqSet>,
+    /// 状態。`sd` の深さの盤を表す。`synced` が偽なら、根より前の局面のまま
+    st: Option<Box<IncState>>,
+    synced: bool,
+    sd: usize,
+    jr: Journal,
+}
+
+impl RippleStack {
+    pub fn new(root: RippleBoard) -> RippleStack {
+        RippleStack {
+            boards: vec![root],
+            cands: vec![SqSet::default()],
+            st: None,
+            synced: false,
+            sd: 0,
+            jr: Journal::default(),
+        }
+    }
+
+    /// 探索の根で作り直す。状態は残し、最初の評価で根の盤へ合わせる。
+    pub fn reset(&mut self, root: RippleBoard) {
+        self.boards.clear();
+        self.boards.push(root);
+        self.cands.clear();
+        self.cands.push(SqSet::default());
+        self.synced = false;
+        self.sd = 0;
+        self.jr.clear();
+    }
+
+    /// 今の深さの盤。
+    pub fn board(&self) -> &RippleBoard {
+        self.boards.last().unwrap()
     }
 
     /// 1手進めた。`d` は進めた手の差分の材料。null moveは `count` が0。
     #[inline]
     pub fn push(&mut self, d: &DirtyPiece) {
-        let c = &mut self.cur;
-        let mut u = Undo {
-            sq: [81; 2],
-            code: [0; 2],
-            hands: c.hands,
-            kings: c.kings,
-        };
+        let mut c = self.boards.last().unwrap().clone();
+        let mut cand = SqSet::default();
         if d.count > 0 {
             let pc = d.piece_new[0];
             let us = pc.color().index();
             if d.from[0] != Square::NONE {
                 let f = d.from[0].index();
-                u.sq[0] = f as u8;
-                u.code[0] = c.codes[f];
                 c.codes[f] = 0;
-                self.touched.add(f);
+                cand.add(f);
             } else {
                 c.hands[us][hand_index(pc)] -= 1;
             }
             let to = d.to[0].index();
-            u.sq[1] = to as u8;
-            u.code[1] = c.codes[to];
             c.codes[to] = piece_code(pc);
-            self.touched.add(to);
+            cand.add(to);
             if d.count == 2 {
                 c.hands[us][hand_index(d.piece_new[1])] += 1;
             }
@@ -855,26 +1039,72 @@ impl Tracker {
             }
         }
         c.stm = c.stm.flip();
-        self.undo.push(u);
+        self.boards.push(c);
+        self.cands.push(cand);
     }
 
-    /// 1手戻した。
+    /// 1手戻した。その深さまで計算済みなら書き戻す。
     #[inline]
     pub fn pop(&mut self) {
-        let Some(u) = self.undo.pop() else {
+        let top = self.boards.len() - 1;
+        if top == 0 {
             return;
-        };
-        let c = &mut self.cur;
-        for i in (0..2).rev() {
-            let s = u.sq[i] as usize;
-            if s < 81 {
-                c.codes[s] = u.code[i];
-                self.touched.add(s);
-            }
         }
-        c.hands = u.hands;
-        c.kings = u.kings;
-        c.stm = c.stm.flip();
+        if self.sd == top {
+            self.jr.rollback(self.st.as_deref_mut().unwrap());
+            self.sd -= 1;
+        }
+        self.boards.pop();
+        self.cands.pop();
+    }
+
+    /// 今の深さの状態を計算して返す。
+    pub fn evaluate(&mut self, qn: &QNet, layers: usize) -> &IncState {
+        let stats = stats_enabled();
+        let top = self.boards.len() - 1;
+        if stats {
+            STATS.evals.fetch_add(1, Ordering::Relaxed);
+            STATS
+                .fwd
+                .fetch_add((top - self.sd) as u64, Ordering::Relaxed);
+        }
+        match &mut self.st {
+            None => {
+                // 初めての評価。根から全部を計算する
+                self.st = Some(Box::new(full(qn, layers, &self.boards[0])));
+                self.synced = true;
+                self.sd = 0;
+            }
+            Some(st) if !self.synced => {
+                // 根より前の局面の状態を、根の盤へ合わせる（記録は残さない）
+                update_from(qn, layers, st, &self.boards[0], SqSet::ALL);
+                self.synced = true;
+                self.sd = 0;
+            }
+            Some(_) => {}
+        }
+        let st = self.st.as_deref_mut().unwrap();
+        while self.sd < top {
+            self.sd += 1;
+            self.jr.begin(st);
+            update_j(
+                qn,
+                layers,
+                st,
+                &mut self.jr,
+                &self.boards[self.sd],
+                self.cands[self.sd],
+            );
+        }
+        st
+    }
+
+    /// 毎回全部を計算し直す（速さの比較用）。
+    pub fn evaluate_full(&mut self, qn: &QNet, layers: usize) -> &IncState {
+        let st = full(qn, layers, self.board());
+        self.st = Some(Box::new(st));
+        self.synced = false;
+        self.st.as_deref().unwrap()
     }
 }
 
@@ -1001,9 +1231,8 @@ mod tests {
         }
     }
 
-    /// 乱数の手順で進め戻しながら、ときどき兄弟や遠い局面へ飛んで差分で直し、全計算と一致させる。
-    /// 盤の要約は `Tracker` で進め戻しに合わせて直し、局面から作り直したものとも一致させる。
-    /// null move・駒打ち・駒取り・成り・玉の移動を含む。
+    /// 乱数の手順で進め戻しながら、深さごとの積み上げで差分を計算し、全計算と一致させる。
+    /// 評価を飛ばす深さ、null move・駒打ち・駒取り・成り・玉の移動、根の作り直しを含む。
     #[test]
     fn incremental_matches_full() {
         for layers in [1, 2] {
@@ -1012,30 +1241,30 @@ mod tests {
             let mut rng = Rng(0x9E3779B97F4A7C15);
             let mut checked = 0;
             let mut worst = 0f32;
-            let (mut drops, mut captures, mut kings, mut nulls) = (0, 0, 0, 0);
+            let (mut drops, mut captures, mut kings, mut nulls, mut resets) = (0, 0, 0, 0, 0);
+            let mut pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
+            let mut stack = RippleStack::new(RippleBoard::from_position(&pos));
             for _ in 0..30 {
-                let mut pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
-                let mut tr = Tracker::new(RippleBoard::from_position(&pos));
-                let mut st = full(&qn, layers, &tr.cur);
-                tr.touched = SqSet::default();
+                pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
+                stack.reset(RippleBoard::from_position(&pos));
                 // None は null move
-                let mut stack: Vec<Option<himawari_core::Move>> = Vec::new();
+                let mut moves: Vec<Option<himawari_core::Move>> = Vec::new();
                 for _ in 0..200 {
                     let mut list = MoveList::default();
                     generate_legal(&pos, true, &mut list);
                     if list.is_empty() {
                         break;
                     }
-                    if !stack.is_empty() && rng.next().is_multiple_of(4) {
-                        match stack.pop().unwrap() {
+                    if !moves.is_empty() && rng.next().is_multiple_of(4) {
+                        match moves.pop().unwrap() {
                             Some(m) => pos.undo_move(m),
                             None => pos.undo_null_move(),
                         }
-                        tr.pop();
+                        stack.pop();
                     } else if !pos.in_check() && rng.next().is_multiple_of(16) {
                         pos.do_null_move();
-                        tr.push(&pos.state().dirty);
-                        stack.push(None);
+                        stack.push(&pos.state().dirty);
+                        moves.push(None);
                         nulls += 1;
                     } else {
                         let m = list.as_slice()[(rng.next() % list.len() as u64) as usize];
@@ -1044,34 +1273,62 @@ mod tests {
                         drops += usize::from(d.count == 1 && d.from[0] == Square::NONE);
                         captures += usize::from(d.count == 2);
                         kings += usize::from(d.king_moved);
-                        tr.push(&d);
-                        stack.push(Some(m));
+                        stack.push(&d);
+                        moves.push(Some(m));
                     }
-                    assert_eq!(tr.cur, RippleBoard::from_position(&pos), "盤の要約がずれた");
-                    // 評価を飛ばす局面も混ぜ、複数手ぶんの差をまとめて直す
+                    let b = RippleBoard::from_position(&pos);
+                    assert_eq!(*stack.board(), b, "盤がずれた");
+                    if rng.next().is_multiple_of(50) {
+                        // 探索の根を作り直す。状態は前の局面のまま残る
+                        stack.reset(b.clone());
+                        moves.clear();
+                        resets += 1;
+                    }
+                    // 評価を飛ばす深さも混ぜ、複数手ぶんをまとめて進める
                     if rng.next().is_multiple_of(3) {
                         continue;
                     }
-                    update_from(&qn, layers, &mut st, &tr.cur, tr.touched);
-                    tr.touched = SqSet::default();
-                    let f = full(&qn, layers, &tr.cur);
-                    // 浮動小数の全計算（`RippleNet::evaluate_logit`）とは、丸めのぶんだけずれてよい
-                    let d = (head(&qn, &net, &st) - net.evaluate_logit(&tr.cur)).abs();
-                    worst = worst.max(d);
+                    let st = stack.evaluate(&qn, layers);
+                    let f = full(&qn, layers, &b);
                     assert!(
-                        eq(&st, &f),
+                        eq(st, &f),
                         "層{layers}: 差分と全計算が一致しない: {}",
                         pos.to_sfen()
                     );
+                    worst = worst.max((head(&qn, &net, st) - net.evaluate_logit(&b)).abs());
                     checked += 1;
                 }
             }
             assert!(checked > 1000, "{checked}");
             println!("層{layers}: 浮動小数の全計算との差の最大 {worst}");
             assert!(
-                drops > 20 && captures > 50 && kings > 50 && nulls > 20,
-                "手の種類が足りない: 打 {drops} 取 {captures} 玉 {kings} null {nulls}"
+                drops > 20 && captures > 50 && kings > 50 && nulls > 20 && resets > 5,
+                "手の種類が足りない: 打 {drops} 取 {captures} 玉 {kings} null {nulls} 根 {resets}"
             );
+        }
+    }
+
+    /// 前回評価した盤との全升の比べ合わせで直す経路（根の合わせ込みで使う）も全計算と一致する。
+    #[test]
+    fn update_from_any_board_matches_full() {
+        let net = RippleNet::random_symmetric(5, 2);
+        let qn = QNet::new(&net).unwrap();
+        let mut rng = Rng(12345);
+        let mut pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
+        let mut st = full(&qn, 2, &RippleBoard::from_position(&pos));
+        for i in 0..400 {
+            let mut list = MoveList::default();
+            generate_legal(&pos, true, &mut list);
+            if list.is_empty() {
+                pos = Position::from_sfen(himawari_core::SFEN_STARTPOS).unwrap();
+                continue;
+            }
+            pos.do_move(list.as_slice()[(rng.next() % list.len() as u64) as usize]);
+            if i % 3 == 0 {
+                let b = RippleBoard::from_position(&pos);
+                update(&qn, 2, &mut st, &b);
+                assert!(eq(&st, &full(&qn, 2, &b)));
+            }
         }
     }
 }
