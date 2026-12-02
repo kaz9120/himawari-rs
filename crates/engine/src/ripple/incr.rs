@@ -524,44 +524,11 @@ struct GroupChange {
     new: u8,
 }
 
-/// 前回評価した状態 `st` を、盤 `b` の状態へ直す。駒が変わりうる升は `cand` に限る。
-#[allow(clippy::needless_range_loop)]
-pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard, cand: SqSet) {
-    let stats = stats_enabled();
-    let mut changed = SqSet::default();
-    for s in cand.iter() {
-        if st.board.codes[s] != b.codes[s] {
-            changed.add(s);
-        }
-    }
-    let king_moved = [
-        st.board.kings[0] != b.kings[0],
-        st.board.kings[1] != b.kings[1],
-    ];
-    if changed.is_empty() && !king_moved[0] && !king_moved[1] && st.board.hands == b.hands {
-        st.board.stm = b.stm;
-        if stats {
-            STATS.evals.fetch_add(1, Ordering::Relaxed);
-        }
-        return;
-    }
-    let old = st.board.clone();
-    let old = &old;
-
-    for c in changed.iter() {
-        st.psq += qn.psqt_board[c * PIECE_CODES + b.codes[c] as usize]
-            - qn.psqt_board[c * PIECE_CODES + old.codes[c] as usize];
-    }
-
-    // 層1: 変わった行だけ足し引きし、触った升を2値化し直す
-    let mut occ_new = st.occ;
-    for c in changed.iter() {
-        occ_new = occ_new & !(1u128 << c) | u128::from(b.codes[c] != 0) << c;
-    }
-    let l1 = l1_delta(qn, st, old, b, changed, occ_new);
-    st.occ = occ_new;
+/// 層1の触った升を2値化し直し、反転したビットを見ている層2の升（多くて9升）へ伝える。
+/// 層2の合計が変わりうる升を返す。層が1つなら、層1の状態が変わった升を返す。
+#[inline]
+fn propagate_l1(qn: &QNet, layers: usize, st: &mut IncState, l1: SqSet, flips: &mut u64) -> SqSet {
     let mut l2_mark = SqSet::default();
-    let mut flips = 0u64;
     for s in l1.iter() {
         let nb = binarize(&st.z1[s]);
         let diff = nb ^ st.bits1[s];
@@ -573,8 +540,8 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             l2_mark.add(s);
             continue;
         }
-        flips += u64::from(diff.count_ones());
-        // 反転したビットを、見ている層2の升へ伝える。升sは升tから見て位置 d にいる
+        *flips += u64::from(diff.count_ones());
+        // 升sは升tから見て位置 d にいる
         let (f, r) = ((s / 9) as i32, (s % 9) as i32);
         for df in -1..=1 {
             for dr in -1..=1 {
@@ -600,57 +567,73 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             }
         }
     }
+    l2_mark
+}
 
-    // 層2: 玉との位置関係の行。駒の変わった升と、玉が動いた色で区分の変わった升だけ直す
-    if layers >= 2 {
-        for s in changed.iter() {
-            for c in 0..2 {
-                let ro = king_row(c, old.codes[s], s, old.kings[c]);
-                let rn = king_row(c, b.codes[s], s, b.kings[c]);
-                match (ro, rn) {
-                    (Some(o), Some(n)) => swap_row(&mut st.z2[s], tk_row(qn, o), tk_row(qn, n)),
-                    (Some(o), None) => sub_row(&mut st.z2[s], tk_row(qn, o)),
-                    (None, Some(n)) => add_row(&mut st.z2[s], tk_row(qn, n)),
-                    (None, None) => {}
+/// 層2の玉との位置関係の行。駒の変わった升と、玉が動いた色で区分の変わった升だけ直す。
+#[inline]
+#[allow(clippy::needless_range_loop)]
+fn king_delta(
+    qn: &QNet,
+    st: &mut IncState,
+    old: &RippleBoard,
+    b: &RippleBoard,
+    changed: SqSet,
+    king_moved: [bool; 2],
+    l2_mark: &mut SqSet,
+) {
+    for s in changed.iter() {
+        for c in 0..2 {
+            let ro = king_row(c, old.codes[s], s, old.kings[c]);
+            let rn = king_row(c, b.codes[s], s, b.kings[c]);
+            match (ro, rn) {
+                (Some(o), Some(n)) => swap_row(&mut st.z2[s], tk_row(qn, o), tk_row(qn, n)),
+                (Some(o), None) => sub_row(&mut st.z2[s], tk_row(qn, o)),
+                (None, Some(n)) => add_row(&mut st.z2[s], tk_row(qn, n)),
+                (None, None) => {}
+            }
+        }
+        l2_mark.add(s);
+    }
+    let region = &geo().region;
+    for c in 0..2 {
+        if !king_moved[c] {
+            continue;
+        }
+        let (k0, k1) = (old.kings[c] as usize, b.kings[c] as usize);
+        for s in 0..81 {
+            if changed.has(s) {
+                continue;
+            }
+            let code = b.codes[s];
+            if k0 < 81 && k1 < 81 {
+                if region[s][k0] == region[s][k1] {
+                    continue;
+                }
+                let base = (c * PIECE_CODES + code as usize) * KING_REGIONS;
+                swap_row(
+                    &mut st.z2[s],
+                    tk_row(qn, base + region[s][k0] as usize),
+                    tk_row(qn, base + region[s][k1] as usize),
+                );
+            } else {
+                if let Some(o) = king_row(c, code, s, k0 as u8) {
+                    sub_row(&mut st.z2[s], tk_row(qn, o));
+                }
+                if let Some(n) = king_row(c, code, s, k1 as u8) {
+                    add_row(&mut st.z2[s], tk_row(qn, n));
                 }
             }
             l2_mark.add(s);
         }
-        let region = &geo().region;
-        for c in 0..2 {
-            if !king_moved[c] {
-                continue;
-            }
-            let (k0, k1) = (old.kings[c] as usize, b.kings[c] as usize);
-            for s in 0..81 {
-                if changed.has(s) {
-                    continue;
-                }
-                let code = b.codes[s];
-                if k0 < 81 && k1 < 81 {
-                    if region[s][k0] == region[s][k1] {
-                        continue;
-                    }
-                    let base = (c * PIECE_CODES + code as usize) * KING_REGIONS;
-                    swap_row(
-                        &mut st.z2[s],
-                        tk_row(qn, base + region[s][k0] as usize),
-                        tk_row(qn, base + region[s][k1] as usize),
-                    );
-                } else {
-                    if let Some(o) = king_row(c, code, s, k0 as u8) {
-                        sub_row(&mut st.z2[s], tk_row(qn, o));
-                    }
-                    if let Some(n) = king_row(c, code, s, k1 as u8) {
-                        add_row(&mut st.z2[s], tk_row(qn, n));
-                    }
-                }
-                l2_mark.add(s);
-            }
-        }
     }
+}
 
-    // 層2の状態。変わった部分状態を先に集め、読み出し表の行を先読みしてから足し引きする
+/// 層2の状態を2値化し直し、変わった部分状態ごとに読み出し表の古い行を引き新しい行を足す。
+/// 変わった部分状態を先に集め、読み出し表の行を先読みしてから足し引きする。
+/// 2値化し直した升の数と、付け替えた部分状態の数を返す。
+#[inline]
+fn readout_delta(qn: &QNet, layers: usize, st: &mut IncState, l2_mark: SqSet) -> (u64, u64) {
     let mut changes = std::mem::take(&mut st.changes);
     changes.clear();
     let mut l2_squares = 0u64;
@@ -685,7 +668,6 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
         }
         st.bits2[s] = nb;
     }
-    let nch = changes.len();
     for ch in &changes {
         let (s, j) = (ch.s as usize, ch.j as usize);
         swap_row(
@@ -694,9 +676,21 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             readout_row(qn, s, j, ch.new as usize),
         );
     }
+    let groups = changes.len() as u64;
     st.changes = changes;
+    (l2_squares, groups)
+}
 
-    // 持ち駒: 枚数の変わった駒種の「何枚目か」の行だけ足し引きする
+/// 持ち駒と玉の升の行。持ち駒は枚数の変わった駒種の「何枚目か」の行だけ足し引きする。
+#[inline]
+#[allow(clippy::needless_range_loop)]
+fn global_delta(
+    qn: &QNet,
+    st: &mut IncState,
+    old: &RippleBoard,
+    b: &RippleBoard,
+    king_moved: [bool; 2],
+) {
     if old.hands != b.hands {
         for c in 0..2 {
             for k in 0..7 {
@@ -713,7 +707,6 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             }
         }
     }
-    // 玉の升
     for c in 0..2 {
         if !king_moved[c] {
             continue;
@@ -725,6 +718,46 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             }
         }
     }
+}
+
+/// 前回評価した状態 `st` を、盤 `b` の状態へ直す。駒が変わりうる升は `cand` に限る。
+pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard, cand: SqSet) {
+    let stats = stats_enabled();
+    let mut changed = SqSet::default();
+    for s in cand.iter() {
+        if st.board.codes[s] != b.codes[s] {
+            changed.add(s);
+        }
+    }
+    let king_moved = [
+        st.board.kings[0] != b.kings[0],
+        st.board.kings[1] != b.kings[1],
+    ];
+    if changed.is_empty() && !king_moved[0] && !king_moved[1] && st.board.hands == b.hands {
+        st.board.stm = b.stm;
+        if stats {
+            STATS.evals.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let old = st.board.clone();
+    let old = &old;
+
+    let mut occ_new = st.occ;
+    for c in changed.iter() {
+        st.psq += qn.psqt_board[c * PIECE_CODES + b.codes[c] as usize]
+            - qn.psqt_board[c * PIECE_CODES + old.codes[c] as usize];
+        occ_new = occ_new & !(1u128 << c) | u128::from(b.codes[c] != 0) << c;
+    }
+    let l1 = l1_delta(qn, st, old, b, changed, occ_new);
+    st.occ = occ_new;
+    let mut flips = 0u64;
+    let mut l2_mark = propagate_l1(qn, layers, st, l1, &mut flips);
+    if layers >= 2 {
+        king_delta(qn, st, old, b, changed, king_moved, &mut l2_mark);
+    }
+    let (l2_squares, groups) = readout_delta(qn, layers, st, l2_mark);
+    global_delta(qn, st, old, b, king_moved);
     if stats {
         STATS.evals.fetch_add(1, Ordering::Relaxed);
         STATS
@@ -735,7 +768,7 @@ pub fn update_from(qn: &QNet, layers: usize, st: &mut IncState, b: &RippleBoard,
             .fetch_add(u64::from(l1.0.count_ones()), Ordering::Relaxed);
         STATS.l1_flips.fetch_add(flips, Ordering::Relaxed);
         STATS.l2_squares.fetch_add(l2_squares, Ordering::Relaxed);
-        STATS.l2_groups.fetch_add(nch as u64, Ordering::Relaxed);
+        STATS.l2_groups.fetch_add(groups, Ordering::Relaxed);
         STATS
             .king_moves
             .fetch_add(u64::from(king_moved[0] || king_moved[1]), Ordering::Relaxed);
@@ -845,6 +878,68 @@ impl Tracker {
     }
 }
 
+/// 行列とベクトルの積。`w[i]` が入力 i の重み（出力 4×V 本）。
+///
+/// 同じ和を入力ごとに続けて更新すると、積和の待ち時間が直列につながる（128入力で約500周期）。
+/// 入力を U 本ずつに分けて独立な和に足し、最後にまとめる。和は U×V 本のレジスタに載る。
+#[inline(always)]
+fn matvec<const M: usize, const N: usize, const U: usize, const V: usize>(
+    w: &[[f32; N]],
+    x: &[f32; M],
+) -> [f32; N] {
+    assert!(w.len() == M && M.is_multiple_of(U) && N == 4 * V);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: w は M 行 × N 列の連続した配列で、読むのはその範囲だけ
+    unsafe {
+        use std::arch::aarch64::*;
+        let p = w.as_ptr() as *const f32;
+        let mut acc = [[vdupq_n_f32(0.0); V]; U];
+        for i in (0..M).step_by(U) {
+            for (u, a) in acc.iter_mut().enumerate() {
+                let xi = x[i + u];
+                let row = p.add((i + u) * N);
+                for (v, av) in a.iter_mut().enumerate() {
+                    *av = vfmaq_n_f32(*av, vld1q_f32(row.add(4 * v)), xi);
+                }
+            }
+        }
+        let mut out = [0f32; N];
+        for v in 0..V {
+            let mut s = acc[0][v];
+            for a in &acc[1..] {
+                s = vaddq_f32(s, a[v]);
+            }
+            vst1q_f32(out.as_mut_ptr().add(4 * v), s);
+        }
+        out
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut acc = [[0f32; N]; U];
+        for i in (0..M).step_by(U) {
+            for (u, a) in acc.iter_mut().enumerate() {
+                for o in 0..N {
+                    a[o] += w[i + u][o] * x[i + u];
+                }
+            }
+        }
+        std::array::from_fn(|o| acc.iter().map(|a| a[o]).sum())
+    }
+}
+
+/// 内積。4本の独立な和に分ける。
+#[inline(always)]
+fn dot<const N: usize>(a: &[f32], b: &[f32; N]) -> f32 {
+    let a: &[f32; N] = a.try_into().unwrap();
+    let mut acc = [0f32; 4];
+    for i in (0..N).step_by(4) {
+        for u in 0..4 {
+            acc[u] += a[i + u] * b[i + u];
+        }
+    }
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
+}
+
 /// 後段と駒の点数の近道。`RippleNet::head` と同じ値を、転置した重みで速く計算する
 /// （足す順と駒の点数の丸めが違うので、そのぶんだけずれうる）。
 #[allow(clippy::needless_range_loop)]
@@ -862,25 +957,15 @@ pub fn head(qn: &QNet, net: &RippleNet, st: &IncState) -> f32 {
         x[i] = (st.global[first + i] as f32 * inv).clamp(0.0, 1.0);
         x[half + i] = (st.global[second + i] as f32 * inv).clamp(0.0, 1.0);
     }
-    let mut h1: [f32; H1] = net.b1[..H1].try_into().unwrap();
-    for i in 0..GLOBAL {
-        let w = &qn.w1t[i];
-        for o in 0..H1 {
-            h1[o] += w[o] * x[i];
-        }
+    let mut h1 = matvec::<GLOBAL, H1, 4, 4>(&qn.w1t, &x);
+    for o in 0..H1 {
+        h1[o] = (h1[o] + net.b1[o]).clamp(0.0, 1.0);
     }
-    let mut h2: [f32; H2] = net.b2[..H2].try_into().unwrap();
-    for i in 0..H1 {
-        let x = h1[i].clamp(0.0, 1.0);
-        let w = &qn.w2t[i];
-        for o in 0..H2 {
-            h2[o] += w[o] * x;
-        }
-    }
-    let mut out = net.bo;
+    let mut h2 = matvec::<H1, H2, 2, 8>(&qn.w2t, &h1);
     for o in 0..H2 {
-        out += net.wo[o] * h2[o].clamp(0.0, 1.0);
+        h2[o] = (h2[o] + net.b2[o]).clamp(0.0, 1.0);
     }
+    let out = net.bo + dot(&net.wo[..H2], &h2);
     let p = st.psq as f32 / S_PSQT;
     if b.stm == Color::Black {
         out + p
