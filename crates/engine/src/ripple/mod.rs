@@ -69,6 +69,9 @@ pub struct RippleNet {
     pub psqt_board: Vec<f32>,
     pub psqt_hand: Vec<f32>,
     pub lineage: String,
+    /// 層2の表を4ビットずつ前もって足したもの [9][8][16][BITS]。`prepare` で作る。
+    /// 空なら1ビットずつ足す
+    pub t2n: Vec<f32>,
 }
 
 /// 評価1回の内訳。計測用。
@@ -109,6 +112,28 @@ impl RippleNet {
         ]
     }
 
+    /// 計算を速くする前処理の表を作る。読み込みの後に呼ぶ。
+    pub fn prepare(mut self) -> RippleNet {
+        let mut t = vec![0f32; 9 * 8 * 16 * BITS];
+        for d in 0..9 {
+            for g in 0..8 {
+                for v in 1..16usize {
+                    let o = ((d * 8 + g) * 16 + v) * BITS;
+                    for i in 0..4 {
+                        if v >> i & 1 == 1 {
+                            let k = 4 * g + i;
+                            for n in 0..BITS {
+                                t[o + n] += self.t2[(k * 9 + d) * BITS + n];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.t2n = t;
+        self
+    }
+
     /// 全部を計算し直して状態を作る。
     pub fn compute(&self, b: &RippleBoard) -> RippleState {
         let mut z1 = vec![0f32; 81 * BITS];
@@ -117,15 +142,18 @@ impl RippleNet {
         for s in 0..81 {
             b.l1_rows(s, &mut rows);
             let acc = &mut z1[s * BITS..(s + 1) * BITS];
+            let mut a = [0f32; BITS];
             for &r in &rows {
                 if r == L1_PAD {
                     continue;
                 }
-                let w = &self.t1[r as usize * BITS..(r as usize + 1) * BITS];
-                for (a, x) in acc.iter_mut().zip(w) {
-                    *a += x;
+                let o = r as usize * BITS;
+                let w: &[f32; BITS] = self.t1[o..o + BITS].try_into().unwrap();
+                for n in 0..BITS {
+                    a[n] += w[n];
                 }
             }
+            acc.copy_from_slice(&a);
             bits1[s] = binarize(acc);
         }
 
@@ -153,6 +181,22 @@ impl RippleNet {
                         let src = bits1[(nf * 9 + nr) as usize];
                         // 升 s から見た位置は、入力の升が s のどちら側にあるか
                         let d = ((df + 1) * 3 + (dr + 1)) as usize;
+                        if !self.t2n.is_empty() {
+                            let mut a: [f32; BITS] = acc.try_into().unwrap();
+                            for g in 0..8 {
+                                let v = ((src >> (4 * g)) & 15) as usize;
+                                if v == 0 {
+                                    continue;
+                                }
+                                let o = ((d * 8 + g) * 16 + v) * BITS;
+                                let w: &[f32; BITS] = self.t2n[o..o + BITS].try_into().unwrap();
+                                for n in 0..BITS {
+                                    a[n] += w[n];
+                                }
+                            }
+                            acc.copy_from_slice(&a);
+                            continue;
+                        }
                         let mut m = src;
                         while m != 0 {
                             let k = m.trailing_zeros() as usize;
@@ -176,8 +220,9 @@ impl RippleNet {
             for j in 0..GROUPS {
                 let v = ((st >> (j * GROUP_BITS)) & 0xff) as usize;
                 let off = ((s * GROUPS + j) * 256 + v) * GLOBAL;
-                for (a, x) in global.iter_mut().zip(&self.readout[off..off + GLOBAL]) {
-                    *a += x;
+                let w: &[f32; GLOBAL] = self.readout[off..off + GLOBAL].try_into().unwrap();
+                for n in 0..GLOBAL {
+                    global[n] += w[n];
                 }
             }
         }
@@ -349,7 +394,9 @@ impl RippleNet {
             psqt_board: next(),
             psqt_hand: next(),
             lineage,
-        })
+            t2n: Vec::new(),
+        }
+        .prepare())
     }
 
     /// 乱数で埋めたネット（テスト用）。対称性の結び方を守って作る。
@@ -443,6 +490,7 @@ impl RippleNet {
             psqt_board,
             psqt_hand,
             lineage: "random".into(),
+            t2n: Vec::new(),
         }
     }
 }
@@ -497,5 +545,56 @@ mod tests {
         let back = RippleNet::load(&mut buf.as_slice()).unwrap();
         let b = RippleBoard::from_position(&Position::from_sfen(SFENS[1]).unwrap());
         assert_eq!(net.evaluate(&b), back.evaluate(&b));
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use himawari_core::Position;
+
+    /// 全計算の内訳を測る（`cargo test --release -- --ignored ripple_bench --nocapture`）。
+    #[test]
+    #[ignore]
+    fn ripple_bench() {
+        let net = RippleNet::random_symmetric(7, 2).prepare();
+        let pos = Position::from_sfen(
+            "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
+        )
+        .unwrap();
+        let b = RippleBoard::from_position(&pos);
+        let n = 20000;
+        let t = std::time::Instant::now();
+        let mut rows = [0u16; L1_PER_SQ];
+        let mut x = 0u32;
+        for _ in 0..n {
+            for s in 0..81 {
+                b.l1_rows(s, &mut rows);
+                x = x.wrapping_add(u32::from(rows[20]));
+            }
+        }
+        let rows_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let t = std::time::Instant::now();
+        let mut y = 0f32;
+        for _ in 0..n {
+            y += net.evaluate_logit(&b);
+        }
+        let all_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let net1 = RippleNet::random_symmetric(7, 1).prepare();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            y += net1.evaluate_logit(&b);
+        }
+        let l1_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let st = net.compute(&b);
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            y += net.head(&b, &st.global);
+        }
+        let head_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let on2: u32 = st.bits2.iter().map(|v| v.count_ones()).sum();
+        println!(
+            "rows {rows_us:.2}us  eval {all_us:.2}us  layers=1 {l1_us:.2}us  head {head_us:.2}us  on2 {on2} ({x} {y})"
+        );
     }
 }

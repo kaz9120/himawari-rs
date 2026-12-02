@@ -4,7 +4,7 @@
 //! NNUEはHalfKPに、利きを入力にする側のaccumulatorを足した構成である（構成は build.rs）。
 //! push/popはdo_move/undo_moveと対で呼ぶ契約。
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use himawari_core::Color;
 #[cfg(test)]
@@ -12,6 +12,7 @@ use himawari_core::Position;
 
 use crate::nnue::NnueNetwork;
 use crate::nnue_acc::{EvalBoard, NnueState};
+use crate::ripple::{RippleBoard, RippleNet};
 use crate::value::Value;
 
 const TEMPO: Value = 20;
@@ -19,6 +20,20 @@ const TEMPO: Value = 20;
 pub enum Evaluator {
     Material(MaterialEval),
     Nnue(NnueEval),
+    /// 波紋ネット（実験中）。全部を計算し直すので遅い。ノード数固定の対局で質を測る用
+    Ripple(Arc<RippleNet>),
+}
+
+/// 読み込んだ波紋ネット。USIのEvalFileが波紋ネットなら、NNUEの代わりにここへ置く。
+/// スレッドの組み立て（`thread.rs`）はNNUEのネットを渡されなかったとき、ここを見る。
+static RIPPLE_NET: RwLock<Option<Arc<RippleNet>>> = RwLock::new(None);
+
+pub fn set_ripple_net(net: Option<Arc<RippleNet>>) {
+    *RIPPLE_NET.write().unwrap() = net;
+}
+
+pub fn ripple_net() -> Option<Arc<RippleNet>> {
+    RIPPLE_NET.read().unwrap().clone()
 }
 
 /// NNUE評価。ネットは全スレッド共有、
@@ -49,6 +64,7 @@ impl Evaluator {
         match self {
             Evaluator::Material(m) => m.depth = 0,
             Evaluator::Nnue(n) => n.state.reset(),
+            Evaluator::Ripple(_) => {}
         }
     }
 
@@ -56,6 +72,7 @@ impl Evaluator {
         match self {
             Evaluator::Material(m) => m.depth += 1,
             Evaluator::Nnue(n) => n.state.push(pos),
+            Evaluator::Ripple(_) => {}
         }
     }
 
@@ -66,6 +83,7 @@ impl Evaluator {
                 debug_assert!(m.depth >= 0, "push/popの対応が壊れている");
             }
             Evaluator::Nnue(n) => n.state.pop(),
+            Evaluator::Ripple(_) => {}
         }
     }
 
@@ -82,6 +100,15 @@ impl Evaluator {
                 v + TEMPO
             }
             Evaluator::Nnue(n) => n.state.evaluate(&n.net, pos),
+            Evaluator::Ripple(net) => {
+                let b = RippleBoard::build(
+                    |s| pos.piece_on(s),
+                    |c, pt| pos.hand_count(c, pt),
+                    |c| pos.king(c),
+                    pos.side_to_move(),
+                );
+                net.evaluate(&b).clamp(-20000, 20000)
+            }
         }
     }
 }
