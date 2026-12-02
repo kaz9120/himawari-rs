@@ -1455,6 +1455,33 @@ mod tests {
 mod range_probe {
     use super::*;
 
+    /// 網の読み出し表をビットごとの行の和に作り直して書き出す（計測用の合成の網を作る）。
+    /// HMWR_RIPPLE_NET で入力、HMWR_RIPPLE_OUT で出力を渡す。
+    #[test]
+    #[ignore]
+    fn write_bit_additive() {
+        let path = std::env::var("HMWR_RIPPLE_NET").unwrap();
+        let out = std::env::var("HMWR_RIPPLE_OUT").unwrap();
+        let mut net = RippleNet::load(&mut std::fs::File::open(path).unwrap()).unwrap();
+        for sj in 0..81 * GROUPS {
+            let o = sj * 256 * GLOBAL;
+            for v in 0..256usize {
+                if v.count_ones() == 1 {
+                    continue;
+                }
+                for n in 0..GLOBAL {
+                    net.readout[o + v * GLOBAL + n] = (0..GROUP_BITS)
+                        .filter(|i| v >> i & 1 == 1)
+                        .map(|i| net.readout[o + (1 << i) * GLOBAL + n])
+                        .sum();
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        net.save(&mut buf).unwrap();
+        std::fs::write(out, buf).unwrap();
+    }
+
     /// 学習済みの網で、差分の評価値と浮動小数の全計算の差を見る。
     #[test]
     #[ignore]
