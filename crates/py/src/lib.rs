@@ -1,3 +1,5 @@
+mod ripple;
+
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -392,6 +394,10 @@ fn himawari(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(save_hmwr, m)?)?;
     m.add_function(wrap_pyfunction!(load_hmwr, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_records, m)?)?;
+    m.add_function(wrap_pyfunction!(ripple::ripple_extract_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(ripple::ripple_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(ripple::ripple_save, m)?)?;
+    m.add_function(wrap_pyfunction!(ripple::ripple_evaluate_records, m)?)?;
     m.add("FT_IN", FT_IN)?;
     m.add("FT_OUT", FT_OUT)?;
     m.add("CONCAT", CONCAT)?;

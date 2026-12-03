@@ -102,6 +102,16 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     )
     t.set_defaults(func=train)
 
+    from . import ripple
+
+    ripple.add_arguments(
+        ss.add_parser(
+            "ripple",
+            help="波紋ネット（実験中の評価関数）を学習する",
+            description="data/nets/<名前>.ripl へ書き出す。切り離して走る。",
+        )
+    )
+
     t = ss.add_parser(
         "eval",
         help="ネットの検証損失を測る",

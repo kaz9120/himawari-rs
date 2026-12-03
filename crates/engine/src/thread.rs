@@ -413,7 +413,10 @@ fn spawn_worker(
                     let root = j.pos.clone();
                     let evaluator = match &net {
                         Some(n) => Evaluator::nnue(Arc::clone(n)),
-                        None => Evaluator::material(),
+                        None => match crate::eval::ripple_net() {
+                            Some(r) => Evaluator::ripple(r),
+                            None => Evaluator::material(),
+                        },
                     };
                     let mut worker = Worker::new(
                         j.pos,

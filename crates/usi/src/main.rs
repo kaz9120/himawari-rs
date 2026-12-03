@@ -582,6 +582,31 @@ fn load_eval(path: &str) -> Option<(String, std::sync::Arc<NnueNetwork>)> {
             std::process::exit(1);
         }
     };
+    // 波紋ネット（実験中）は先頭の魔法の語で見分ける。NNUEを渡さず、評価関数の
+    // 置き場へ置く。スレッドはNNUEがなければそこを見る
+    {
+        use std::io::{Read, Seek};
+        let mut head = [0u8; 8];
+        let n = f.read(&mut head).unwrap_or(0);
+        let _ = f.seek(std::io::SeekFrom::Start(0));
+        if himawari_engine::ripple::RippleNet::is_ripple(&head[..n]) {
+            match himawari_engine::ripple::RippleNet::load(&mut std::io::BufReader::new(f)) {
+                Ok(net) => {
+                    print_line(&format!(
+                        "info string EvalFile loaded: {path} ({})",
+                        net.lineage
+                    ));
+                    himawari_engine::eval::set_ripple_net(Some(std::sync::Arc::new(net)));
+                    return None;
+                }
+                Err(e) => {
+                    print_line(&format!("info string error: failed to load EvalFile: {e}"));
+                    std::process::exit(1);
+                }
+            }
+        }
+        himawari_engine::eval::set_ripple_net(None);
+    }
     match himawari_engine::nnue_io::load(&mut f) {
         Ok((net, lineage)) => {
             print_line(&format!("info string EvalFile loaded: {path} ({lineage})"));
@@ -782,7 +807,15 @@ fn main() {
                     (None, None) => {}
                 }
             }
-            "quit" => break,
+            "quit" => {
+                if himawari_engine::ripple::incr::stats_enabled() {
+                    print_line(&format!(
+                        "info string {}",
+                        himawari_engine::ripple::incr::report()
+                    ));
+                }
+                break;
+            }
             _ => {}
         }
     }

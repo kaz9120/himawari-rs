@@ -12,6 +12,7 @@ pub mod nnue_acc;
 pub mod nnue_io;
 pub mod nnue_simd;
 pub mod prefetch;
+pub mod ripple;
 pub mod search;
 pub mod side_feat;
 pub mod thread;
