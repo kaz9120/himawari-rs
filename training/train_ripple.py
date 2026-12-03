@@ -105,6 +105,9 @@ def main():
     p.add_argument("--checkpoint", default="", help="最良の検証損失のstate_dictの置き場")
     p.add_argument("--resume", default="")
     p.add_argument("--init", default="", help="重みの初期値にするチェックポイント（形の合う表だけ読む）")
+    p.add_argument("--teacher", default="", help="蒸留の教師にする連続値の網のチェックポイント")
+    p.add_argument("--distill", type=float, default=0.0,
+                   help="教師の出力を的に混ぜる割合。的 = (1-a)・ラベル + a・sigmoid(教師)")
     args = p.parse_args()
 
     torch.manual_seed(args.seed)
@@ -129,6 +132,14 @@ def main():
         sd = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
         model.load_state_dict(sd, strict=False)
         print(f"初期値: {args.init}（{len(sd)}個の表）", file=sys.stderr, flush=True)
+    teacher = None
+    if args.teacher:
+        teacher = RippleModel(layers=args.layers, act="relaxed", readout=args.readout).to(device)
+        teacher.load_state_dict(torch.load(args.teacher, map_location=device)["model"])
+        teacher.eval()
+        for q in teacher.parameters():
+            q.requires_grad_(False)
+        print(f"蒸留の教師: {args.teacher}（割合 {args.distill}）", file=sys.stderr, flush=True)
     step = 0
     best = float("inf")
     if args.resume:
@@ -165,6 +176,11 @@ def main():
             out, (z1, s1, z2, s2) = model(b, tb, return_states=True)
             loss = F.binary_cross_entropy_with_logits(out, b["target"])
             total_loss = loss
+            if teacher is not None and args.distill > 0:
+                with torch.no_grad():
+                    tout = torch.sigmoid(teacher(b, teacher.tables()))
+                mix = (1 - args.distill) * b["target"] + args.distill * tout
+                total_loss = F.binary_cross_entropy_with_logits(out, mix)
             rate1 = s1.mean()
             rate2 = s2.mean()
             if args.sparse_coef > 0:
