@@ -105,6 +105,8 @@ def main():
     p.add_argument("--checkpoint", default="", help="最良の検証損失のstate_dictの置き場")
     p.add_argument("--resume", default="")
     p.add_argument("--init", default="", help="重みの初期値にするチェックポイント（形の合う表だけ読む）")
+    p.add_argument("--init-shift", action="store_true",
+                   help="連続値の網を初期値にして anneal で学ぶとき、層の合計を0.5ずらして k=1 で一致させる")
     p.add_argument("--teacher", default="", help="蒸留の教師にする連続値の網のチェックポイント")
     p.add_argument("--distill", type=float, default=0.0,
                    help="教師の出力を的に混ぜる割合。的 = (1-a)・ラベル + a・sigmoid(教師)")
@@ -132,6 +134,13 @@ def main():
         sd = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
         model.load_state_dict(sd, strict=False)
         print(f"初期値: {args.init}（{len(sd)}個の表）", file=sys.stderr, flush=True)
+        if args.init_shift:
+            # 連続値の clamp(z,0,1) を anneal の clamp(k·z+0.5,0,1) の k=1 に合わせる。
+            # 層の合計から0.5を引く。層1は1升に1つだけ立つ自分の升の行、層2は升ごとの定数で引く
+            with torch.no_grad():
+                model.t1[240:240 + 81 * 29] -= 0.5
+                model.c2 -= 0.5
+            print("初期値の層の合計を0.5ずらした", file=sys.stderr, flush=True)
     teacher = None
     if args.teacher:
         teacher = RippleModel(layers=args.layers, act="relaxed", readout=args.readout).to(device)
@@ -185,13 +194,13 @@ def main():
             rate2 = s2.mean()
             if args.sparse_coef > 0:
                 pen = F.relu(rate1 - args.sparse_target)
-                if args.layers == 2:
+                if args.layers >= 2:
                     pen = pen + F.relu(rate2 - args.sparse_target)
                 total_loss = total_loss + args.sparse_coef * pen
             if args.change_coef > 0:
                 _, n1, _, n2 = model.states(tb, b["l1_next"], b["kr_next"])
                 ch = (s1 - n1).abs().sum(dim=(1, 2)).mean()
-                if args.layers == 2:
+                if args.layers >= 2:
                     ch = ch + (s2 - n2).abs().sum(dim=(1, 2)).mean()
                 total_loss = total_loss + args.change_coef * ch
             opt.zero_grad(set_to_none=True)
@@ -241,9 +250,9 @@ def main():
 
     v = validate(model, valid, device)
     print(f"最終 valid {v:.5f}（最良 {min(best, v):.5f}）", file=sys.stderr, flush=True)
-    if args.bits != 32:
+    if args.bits != 32 or args.layers == 3:
         torch.save({"model": model.state_dict()}, args.out + ".final.ckpt")
-        print(f"書き出し: {args.out}.final.ckpt（{args.bits}ビットは推論側に書き出せない）",
+        print(f"書き出し: {args.out}.final.ckpt（{args.bits}ビット・層{args.layers}は推論側に書き出せない）",
               file=sys.stderr, flush=True)
         return
     model.export(args.out, f"ripple layers={args.layers} act={args.act} readout={args.readout} name={args.name} "

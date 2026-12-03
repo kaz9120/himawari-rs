@@ -23,7 +23,7 @@ def add_arguments(t: argparse.ArgumentParser) -> None:
     t.add_argument("--data", default="pool1", metavar="名前", help="学習データ（既定 pool1）")
     t.add_argument("--positions", type=int, default=100_000_000, metavar="N",
                    help="学習データの先頭のこの件数だけを使う（既定 1億）")
-    t.add_argument("--layers", type=int, default=2, choices=(1, 2), help="升の層の数")
+    t.add_argument("--layers", type=int, default=2, choices=(1, 2, 3), help="升の層の数。3は検証損失の足切り用で推論側に書き出せない")
     t.add_argument("--act", default="binary", choices=("binary", "relaxed", "anneal"),
                    help="状態の作り方。relaxedは2値化しない統制")
     t.add_argument("--extra", metavar="引数",

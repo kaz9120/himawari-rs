@@ -67,8 +67,8 @@ class _BinarySTE(torch.autograd.Function):
 class RippleModel(nn.Module):
     def __init__(self, layers=2, act="binary", readout="bits", bits=BITS):
         super().__init__()
-        if layers not in (1, 2):
-            raise ValueError("layers は1か2")
+        if layers not in (1, 2, 3):
+            raise ValueError("layers は1か2か3")
         if act not in ("binary", "relaxed", "anneal"):
             raise ValueError("act は binary か relaxed か anneal")
         if readout not in ("bits", "table"):
@@ -94,6 +94,11 @@ class RippleModel(nn.Module):
         self.t2 = nn.Parameter(torch.empty(self.half, self.bits, 3, 3).uniform_(-0.1, 0.1))
         self.c2 = nn.Parameter(torch.zeros(81, self.half))
         self.tk = nn.Parameter(torch.empty(KING_ROWS, self.half).uniform_(-0.1, 0.1))
+        if layers == 3:
+            # 層3は層2と同じ形の畳み込み。検証損失の足切り用で、推論側には書き出せない
+            self.t3 = nn.Parameter(torch.empty(self.half, self.bits, 3, 3).uniform_(-0.1, 0.1))
+            self.c3 = nn.Parameter(torch.zeros(81, self.half))
+            self.tk3 = nn.Parameter(torch.empty(KING_ROWS, self.half).uniform_(-0.1, 0.1))
         # 読み出しの段階1（ビットごとの行）[81, 32, 64]
         self.u = nn.Parameter(torch.empty(81, self.bits, GHALF).uniform_(-0.05, 0.05))
         if readout == "table":
@@ -135,6 +140,10 @@ class RippleModel(nn.Module):
         pb = self.psqt_b - self.psqt_b[self.psqt_flip]
         ph = self._pad((self.psqt_h - self.psqt_h[self.hand_flip]).unsqueeze(1)).squeeze(1)
         tb = dict(t1=t1, w2=w2, c2=c2, tk=tk, u=u, hand=hand, ksq=ksq, g0=g0, pb=pb, ph=ph)
+        if self.layers == 3:
+            tb["w3"] = torch.cat([self.t3, self.t3.roll(self.half, dims=1).flip(2, 3)], dim=0)
+            tb["c3"] = torch.cat([self.c3, self.c3.flip(0)], dim=1)
+            tb["tk3"] = self._pad(self._tie(self.tk3, self.king_flip))
         if self.readout == "table":
             # [s][j][v][n+64] = resid[80-s][(j+2)%4][v][n]
             r2 = self.resid.flip(0).roll(-2, dims=1)
@@ -162,6 +171,14 @@ class RippleModel(nn.Module):
             kr.view(-1, 2), tb["tk"], mode="sum", padding_idx=KING_ROWS
         ).view(b, 81, self.bits)
         s2 = self.activate(z2)
+        if self.layers == 3:
+            # 層3の状態を最後の層として返す（読み出しはこれを読む）
+            x = s2.view(b, 9, 9, self.bits).permute(0, 3, 1, 2)
+            z3 = F.conv2d(x, tb["w3"], padding=1).permute(0, 2, 3, 1).reshape(b, 81, self.bits)
+            z3 = z3 + tb["c3"] + F.embedding_bag(
+                kr.view(-1, 2), tb["tk3"], mode="sum", padding_idx=KING_ROWS
+            ).view(b, 81, self.bits)
+            return z1, s1, z3, self.activate(z3)
         return z1, s1, z2, s2
 
     def head(self, tb, s2, hand, ksq, codes, stm):
