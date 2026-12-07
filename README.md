@@ -158,18 +158,25 @@ Unicodeの番号から元の文字を辿る。将棋所での文字化けを避�
 ### 環境構築
 
 ```sh
-scripts/setup.sh               # ツールチェイン・Python・ビルド・テスト
-export PATH="$PWD/bin:$PATH"   # hmwr コマンドへパスを通す
-gh auth login                  # Releaseの取得に要る
-hmwr data fetch --dataset tanuki2024   # 教師データ（学習を回す場合のみ）
+scripts/setup.sh               # ツールチェイン・Python・評価関数・開始局面集・ビルド・テスト
+export PATH="$PWD/.venv/bin:$PWD/bin:$HOME/.cargo/bin:$PATH"
+gh auth login                  # PRの操作に要る
+hmwr status --config           # コア数と対局の並列度を確かめる
 ```
 
-`scripts/setup.sh` はLinuxとWSL2向けである。macOSでも開発できるが、ツールは
-個別に入れる（Apple Siliconで確認している）。
+`scripts/setup.sh` はmacOS、Linux、WSL2で使う。macOSではCommand Line Toolsと
+Homebrewを先に入れておく。ここまでで、ビルド、計測、SPRTができる。
 
-教師データは生データだけで数百GBある。データセットごとの容量と前処理は
-[docs/DATASETS.md](docs/DATASETS.md)にある。`hmwr data fetch` は
-download・verify・prepareへ分けて実行もできる。
+次の作業には追加の道具が要る。
+
+| 作業 | 入れるもの |
+|---|---|
+| 教師の付け直し、floodgateの棋譜からの局面の取り出し | `pip install cshogi onnxruntime` |
+| `hmwr profile` | `cargo install samply` |
+| `hmwr build pgo` | `rustup component add llvm-tools` |
+
+学習には教師データも要る。現行の教師は公開データから同じものを作り直せないので、
+前の開発機から写す。手順は[docs/DATASETS.md](docs/DATASETS.md)にある。
 
 ### ビルド
 

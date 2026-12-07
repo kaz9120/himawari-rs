@@ -1,2 +1,8 @@
 torch>=2.0
 tensorboard
+numpy
+# py拡張（crates/py）のビルド
+maturin>=1.0,<2.0
+# CIと同じ検査
+pytest
+ruff==0.8.0

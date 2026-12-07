@@ -20,12 +20,15 @@ target
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# 対局用の互角局面集（生成物なのでリポジトリには含めない）
+# 対局用の互角局面集（やねうら王の配布物。scripts/setup.sh が取得する）
 /openings/*
 # 計測条件として固定する局面リストは追跡する
 !/openings/longgame_positions.txt
 !/openings/actdump_positions.txt
 !/openings/profile_late_positions.txt
+!/openings/calm_ply24_8.txt
+!/openings/entering_king_ply40.txt
+!/openings/fg3500_ply6.txt
 # 評価関数ファイル（公開ネット・変換後の独自形式とも含めない）
 /eval/
 *.hmwr
