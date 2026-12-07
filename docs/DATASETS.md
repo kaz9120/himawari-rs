@@ -3,33 +3,57 @@
 学習に使う教師データの所在・形式・前処理手順を持つ。データ本体はリポジトリに
 含めない（`data/` はgitignore）。
 
-教師の局面はtanuki- 2024の78.6億局面である。
-評価値は先頭20億だけをdlshogi 2021版の推論1回で付け直した。
-残り58.5億はtanukiの評価値のままである。いま学習に使う母集団 `pool1` は、
-付け直した20億から重複を除いた17.1億に、付け直した入玉の局面を足したものである
-。母集団を増やす回は止めている。前の教師
-hao_depth9の加工済みpsvは2026-09-08に消した（容量の都合。再取得は
-`hmwr data fetch --dataset hao` で通る）。
+いまの教師は `pool1`（21.5億局面）である。tanuki- 2024の先頭20億局面と入玉の局面の
+評価値をdlshogi 2021版の推論1回で付け直し、重複を除いて混ぜた。
 
-## 手元にあるもの（2026-10-16）
+**`pool1` は作り直せないものとして扱う**。材料は混ぜるときに消費し、付け直した
+局面の台帳（`data/ledger/`）も残っていない。付け直しは速くても約2,600局面/秒なので、
+20億局面に約9日かかる。
+
+## 開発機にだけあるもの（2026-12-07）
+
+リポジトリにもReleasesにもない。開発機を替えるときに写す。
 
 | ファイル | 中身 | 容量 |
 |---|---|---|
 | `data/train/pool1.psv` | 現行ネットの学習データ。21.5億局面（下の「現行ネットの学習条件」） | 86GB |
-| `data/train/train_7860M_q1.psv` | tanuki 2024の学習データ、1手静止化済み。先頭20億の評価値はdlshogiの付け直し（S=430） | 314GB |
-| `data/train/train_7860M_q1.psv.scores-before.i16` | 付け直す前のtanukiの評価値の控え（先頭20億、2バイト×局面数） | 4GB |
-| `data/train/rank_tanuki_210M.rankpsv` | 同じシャッフル出力の先頭から作った兄弟群 | 24GB |
-| `data/train/valid_tanuki_dl430_q1.psv` | tanukiの検証集合20万局面を、dlshogiで付け直したもの。dlshogiのラベルで学習するときに使う | 8MB |
-| `data/train/valid_tanuki.psv` / `_q1.psv` | tanukiの検証集合20万局面（非静止・静止化） | 8MB×2 |
-| `data/train/e4_dl430_train_q1.psv` | E4の1億をdlshogiで付け直したもの | 4GB |
-| `data/ledger/` | dlshogiで点数を付けた局面の盤面ハッシュの台帳。付け直しの重複を避ける | 16GB |
+| `data/train/rank_tanuki_210M.rankpsv` | ランキング損失に使う兄弟群 | 24GB |
+| `data/train/valid_tanuki_dl430_q1.psv` | 検証集合20万局面。dlshogiで付け直したもの。学習の既定 | 8MB |
+| `data/train/valid_tanuki.psv` / `_q1.psv` | 付け直す前の検証集合（非静止・静止化） | 8MB×2 |
+| `training/checkpoints/pool1_2ep_minatt256c/` | 現行ネットの量子化前のチェックポイント。継続学習の起点 | 1.2GB |
+| `data/nets/pool1_2ep_minatt256c.hmwr`（`.best`） | 現行ネットの、FTを並べ替える前のもの | 70MB×2 |
+| `data/profile/perm_pool1_2ep_minatt256c.txt` | FTの並べ替えの順 | 小 |
 | `data/models/dlshogi/` | 付け直しに使うdlshogi 2021版のONNX | 105MB |
-| `data/raw/entering_king/` | 入玉5億の生データ127ファイル（下の「入玉」） | 19GB |
-| `data/raw/floodgate_archive/` | floodgateの全対局の年別アーカイブ（wdoorの7z、GitHubのミラー）。`hmwr data floodgate` が取得する | 2011〜2026年で約3.8GB |
+| `data/book/strong.seeds` | 定跡を掘るときの種 | 12MB |
+| `training/runs/` | 学習の記録。`hmwr net show` が読む | 4MB |
+| `data/spsa/` | SPSAの対象一覧と結果 | 53MB |
 
-過去の実験の中間ファイル（自己生成の `rl_*`、E4の統制、hao由来の3億、入玉の加工済み）は
-2026-10-06に消した。`pool1` の材料（`dl20u`・`ek_dl430`・`ek_new_dl430`）は、
-混ぜるときに消費した。
+評価関数と定跡はReleasesに、開始局面集は `openings/` と `scripts/setup.sh` にある。
+`data/raw/floodgate_archive/` は `hmwr data floodgate` が取得し直す。
+
+### 別の開発機へ写す
+
+新しい開発機で `scripts/setup.sh` を済ませ、SSHで入れるようにしておく
+（macOSは「システム設定 > 一般 > 共有 > リモートログイン」）。
+
+1. 前の開発機のリポジトリのルートで送る。学習しないなら `data/train` を省ける
+
+   ```sh
+   rsync -aP --relative \
+     data/train data/models data/spsa data/book/strong.seeds \
+     data/nets/pool1_2ep_minatt256c.hmwr data/nets/pool1_2ep_minatt256c.hmwr.best \
+     data/profile/perm_pool1_2ep_minatt256c.txt \
+     training/checkpoints/pool1_2ep_minatt256c training/runs \
+     <新しい開発機>:<リポジトリのパス>/
+   ```
+
+2. 新しい開発機のリポジトリのルートで照合する
+
+   ```sh
+   shasum -a 256 -c docs/data.sha256
+   ```
+
+照合が全部通るまで、前の開発機の `data/` を消さない。
 
 ## 利用中: nodchip/tanuki-.nnue-pytorch-2024-07-30.1
 
@@ -47,8 +71,8 @@ hao_depth9の加工済みpsvは2026-09-08に消した（容量の都合。再取
 
 `hmwr data fetch --dataset tanuki2024` で取得し、消費型の全体シャッフル→
 先頭から兄弟群を導出→分割出力を1本ずつ静止化、の順で加工する。空き
-356GBに収まる。生データはシャッフルで消費するので、
-手元に残っているのは `data/raw/tanuki2024/` の1ファイルだけである。
+356GBに収まる。生データはシャッフルで消費し、
+手元に残っていない。
 
 静止化は1手（`--max-plies 1`）。
 `hmwr data quiet` の既定は1手である。既定が16手だった時期に、212GBを誤った条件で
@@ -78,7 +102,7 @@ hao_depth9の加工済みpsvは2026-09-08に消した（容量の都合。再取
 
 ### 規模の制約
 
-RAM 48GBに対し78.6億のpsvは293GBあり、ページキャッシュに載らない。学習器は
+前の開発機（M4 Pro、RAM 48GB）で測った値である。RAM 48GBに対し78.6億のpsvは293GBあり、ページキャッシュに載らない。学習器は
 約48kサンプル/秒で、78.6億の1エポックに約50時間、`pool1` の2エポックに約25時間かかる。
 
 ## 前の教師: nodchip/shogi_hao_depth9
@@ -92,8 +116,7 @@ RAM 48GBに対し78.6億のpsvは293GBあり、ページキャッシュに載ら
 | ライセンス | MIT |
 
 3グループすべてを取得して使い切った。
-生データと `train_2990M*.psv` は消してあり、3億局面の小規模学習用データと検証集合だけを
-残している。取得と前処理は `hmwr data fetch --dataset hao` の1本で通る。
+加工済みのデータも含めて手元に残っていない。取得と前処理は `hmwr data fetch --dataset hao` の1本で通る。
 19.9億から29.9億への増量で+24.8、静止化で+13.9だった。
 
 ## 入玉: nodchip/shogi_suisho5_depth9_entering_king
@@ -108,8 +131,7 @@ RAM 48GBに対し78.6億のpsvは293GBあり、ページキャッシュに載ら
 
 `hmwr data fetch --dataset entering-king` で取得する。Suisho5の評価値は使わず、
 局面だけを取り出してdlshogiで付け直した。重複を除いた約4.4億局面が `pool1` に
-入っている。生データは
-`data/raw/entering_king/` に残してある。
+入っている。生データは手元に残っていない。
 
 
 ## 対局の棋譜: `data/sprt/<名前>.jsonl`
