@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import paths, proc
+from . import config, paths, proc
 
 CLI = ["uvx", "--from", "google-colab-cli==0.8.1", "colab"]
 ROOT = "/content"
@@ -278,6 +278,7 @@ def launch(vm: Vm, argv: list[str]) -> None:
         f"mkdir -p {JOB}; rm -f {JOB}/exit; printf '%s' {shlex.quote(line)} > {JOB}/command\n"
         f"cat > {JOB}/run.sh <<'HMWR_EOF'\n"
         f"cd {REMOTE}\nexport PATH={VENV}/bin:$HOME/.cargo/bin:$PATH PYTHONUNBUFFERED=1\n"
+        f"export RUSTFLAGS={shlex.quote(config.RUSTFLAGS)}\n"
         f"{line} > {JOB}/log 2>&1\necho $? > {JOB}/exit.part; mv {JOB}/exit.part {JOB}/exit\n"
         f"HMWR_EOF\n"
         f"nohup setsid bash {JOB}/run.sh > /dev/null 2>&1 < /dev/null &"
