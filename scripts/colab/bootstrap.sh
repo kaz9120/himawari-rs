@@ -14,7 +14,7 @@ VENV=/content/venv
 if [[ -d "$REPO/.git" ]]; then
 	git -C "$REPO" fetch --quiet "$BUNDLE" HEAD
 else
-	git clone --quiet "$BUNDLE" "$REPO"
+	git clone --quiet --no-checkout "$BUNDLE" "$REPO"
 fi
 git -C "$REPO" -c advice.detachedHead=false checkout --quiet "$COMMIT"
 
