@@ -198,3 +198,42 @@ def test_cli_in_place_dry_run(capsys):
     assert cli.main(["--dry-run", "data", "relabel", "t", "--in-place", "--start", "0", "--count", "10"]) == proc.OK
     out = capsys.readouterr().out
     assert "その場で書き換える" in out and "scores-before.i16" in out
+
+
+def test_relabel_resumes_from_what_was_written(tmp_path):
+    """書きかけの続きから書き、相関には残した分も数える。"""
+    src, dst = tmp_path / "s.psv", tmp_path / "t.psv"
+    src.write_bytes(records([600, -1200, 300, 900]))
+    whole = dl_relabel.relabel(src, dst, dl_relabel.RescaleLabeler(), scale=300.0, batch=1, report=lambda _: None)
+    want = dst.read_bytes()
+    dst.write_bytes(want[: 2 * 40 + 7])  # 3件目の途中で切れた
+    seen = []
+
+    def labeler(rows):
+        seen.append(len(rows))
+        return dl_relabel.RescaleLabeler()(rows)
+
+    got = dl_relabel.relabel(src, dst, labeler, scale=300.0, batch=1, resume=True, report=lambda _: None)
+    assert dst.read_bytes() == want
+    assert sum(seen) == 2
+    assert got["corr_old_new"] == whole["corr_old_new"] and got["mean_abs_new"] == whole["mean_abs_new"]
+
+
+def test_relabel_resume_rejects_another_input(tmp_path):
+    src, dst = tmp_path / "s.psv", tmp_path / "t.psv"
+    src.write_bytes(records([600, -1200]))
+    dst.write_bytes(bytes(40))
+    with pytest.raises(ValueError, match="入力と違う"):
+        dl_relabel.relabel(src, dst, dl_relabel.RescaleLabeler(), resume=True, report=lambda _: None)
+
+
+def test_prefetched_keeps_order_and_raises():
+    assert list(dl_relabel.prefetched(lambda i: i * i, 20, ahead=2)) == [i * i for i in range(20)]
+
+    def broken(i):
+        if i == 3:
+            raise RuntimeError("落ちた")
+        return i
+
+    with pytest.raises(RuntimeError, match="落ちた"):
+        list(dl_relabel.prefetched(broken, 5))
