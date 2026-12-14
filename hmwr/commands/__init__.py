@@ -10,6 +10,7 @@ from . import (
     build,
     ci,
     clean,
+    colab,
     data,
     diag,
     doc,
@@ -24,7 +25,7 @@ from . import (
     status,
 )
 
-MODULES = (status, build, match, sprt, spsa, measure, net, data, book, kifu, analyze, diag, ci, pr, doc, report, clean)
+MODULES = (status, build, match, sprt, spsa, measure, net, data, colab, book, kifu, analyze, diag, ci, pr, doc, report, clean)
 
 __all__ = [
     "MODULES",
@@ -33,6 +34,7 @@ __all__ = [
     "build",
     "ci",
     "clean",
+    "colab",
     "data",
     "diag",
     "doc",
