@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.1](https://github.com/kaz9120/himawari-rs/compare/v0.62.0...v0.62.1) (2026-12-15)
+
+
+### その他の変更
+
+* 学習と教師の付け直しをGoogle Colabで走らせる hmwr colab を足す ([#1083](https://github.com/kaz9120/himawari-rs/issues/1083)) ([75f56eb](https://github.com/kaz9120/himawari-rs/commit/75f56eb1cc405d2c59d969d08852192548a40eaa))
+
 ## [0.62.0](https://github.com/kaz9120/himawari-rs/compare/v0.61.6...v0.62.0) (2026-11-09)
 
 
