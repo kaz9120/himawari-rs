@@ -74,7 +74,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     t.add_argument("--init-ckpt", metavar="パス", help="継続学習の初期値")
     t.add_argument("--lr", metavar="値", help="学習率の頂点。継続学習の既定は1e-4")
     t.add_argument("--warmup", type=int, metavar="N", help="学習率を上げきるまでのステップ数")
-    t.add_argument("--device", metavar="名前", help="mps か cpu（既定 mps）")
+    t.add_argument("--device", metavar="名前", help="mps、cuda、cpu のどれか（既定 mps）")
     t.add_argument("--seed", type=int, default=0, metavar="N", help="乱数種")
     t.add_argument(
         "--arch",

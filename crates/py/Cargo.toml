@@ -14,3 +14,7 @@ numpy = "0.24"
 rayon = "1"
 himawari-core = { path = "../core" }
 himawari-engine = { path = "../engine" }
+
+# glibcのmallocは、並列の抽出で確保が競合して詰まる（src/lib.rs の GLOBAL）
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

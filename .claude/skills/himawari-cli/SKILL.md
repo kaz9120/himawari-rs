@@ -269,6 +269,41 @@ onnxruntimeが要る。MacのCoreMLで約2,600局面/秒、1億局面に約11時
 `data shuffle` の `--limit` は入力の先頭だけを読む。生データの先頭から
 決まった件数を切り出すときに使う。
 
+### Google ColabのGPUで走らせる
+
+学習と教師の付け直しは、手元で打つコマンドの前に `hmwr colab run` を付けると、
+ColabのVMで走る。
+
+```
+hmwr colab run net train <名前> --data <名前> --rank <名前>
+hmwr colab run data relabel <名前> --in <名前> --scale 430
+hmwr colab run --gpu <GPU> net train …   GPUを選ぶ（既定 L4）
+hmwr colab show [<名前>]                 借りているVM、CUの残高、ジョブのログの末尾
+hmwr colab down <名前>                   VMを止める。引き取っていない成果物は消える
+```
+
+1. 変更をコミットする。VMへは最後のコミットを送る（pushは要らない）
+2. `hmwr --dry-run colab run …` で、送るファイルと引き取るファイルを確かめる
+3. `hmwr colab run …` で起動する。切り離して走り、`hmwr status` に出る
+4. `data/status/colab-<名前>.json` の `state` が `running` でなくなるのを待つ
+
+VMを借りてから止めるまでは `hmwr` が受け持つ。VMはジョブごとの使い捨てで、
+Colabには自分で作ったVMを保存する機能がない。環境は `scripts/colab/bootstrap.sh` と
+`scripts/colab/requirements.txt` が毎回同じ手順で作る。ライブラリの版を変えるときは
+`requirements.in` を直し、`requirements.txt` を作り直す。
+
+途中経過は30分ごとに手元へ引き取る。VMが消えたら借り直し、続きから走る。
+手元の実行が止まったときは、同じコマンドをもう一度流すとVMのジョブにつなぎ直す。
+
+- **借りている間は、GPUを使っていなくてもCUが減る。** 手元の実行が落ちるとVMが残ることが
+  ある。`hmwr colab show` で残っていないかを確かめる
+- MacからVMへの送信は約12MB/秒である（2026-12-14の実測）。100GBで約2.3時間かかる
+- `data relabel` は、省くと `--device cuda --precision fp16` で走る。Macで付けた値との差は
+  平均2.4、最大31だった（20万局面、`--scale 430`）
+- L4は約2.6 CU/時で、学習は約14.6万局面/秒、付け直しは約1.3万局面/秒だった
+  （2026-12-15の実測）。同じ構成のM4 Proの学習は約9.7万局面/秒である
+- 初めて使うときは `uvx --from google-colab-cli==0.8.1 colab usage` でログインする
+
 ### 掃除する
 
 ```

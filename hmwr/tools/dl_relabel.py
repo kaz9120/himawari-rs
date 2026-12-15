@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Protocol
@@ -48,12 +50,14 @@ def relabel(
     scale: float = DEFAULT_SCALE,
     batch: int = 4096,
     limit: int | None = None,
+    resume: bool = False,
     report: Callable[[str], None] = print,
     progress: Callable[[int], None] | None = None,
 ) -> dict:
     """srcのscoreを付け直してdstへ書く。元と新しいscoreの相関と規模を返す。
 
     progressを渡すと、バッチごとに処理済みの件数で呼ぶ（状態ファイル用）。
+    resumeなら、dstに書けている分を残して続きから書く。相関には残した分も数える。
     """
     total = src.stat().st_size // PSV_BYTES
     if limit is not None:
@@ -65,17 +69,31 @@ def relabel(
     n = 0.0
     sx = sy = sxx = syy = sxy = 0.0
     abs_x = abs_y = 0.0
-    with open(src, "rb") as fin, open(dst, "wb") as fout:
+    # 書けている件数。レコードの途中で切れた端数は書き直す
+    kept = min(dst.stat().st_size // PSV_BYTES, total) if resume and dst.is_file() else 0
+    if kept:
+        report(f"再開: {kept:,}/{total:,} から")
+    with open(src, "rb") as fin, open(dst, "r+b" if kept else "w+b") as fout:
         while done < total:
-            want = min(batch, total - done)
+            reuse = done < kept
+            want = min(batch, (kept if reuse else total) - done)
             chunk = np.frombuffer(fin.read(want * PSV_BYTES), dtype=np.uint8)
             if chunk.size == 0:
                 break
             rows = chunk.reshape(-1, PSV_BYTES).copy()
             old = rows[:, SCORE_OFFSET : SCORE_OFFSET + 2].copy().view("<i2").ravel()
-            new = to_score(labeler(rows), scale)
-            rows[:, SCORE_OFFSET : SCORE_OFFSET + 2] = new.astype("<i2").view(np.uint8).reshape(-1, 2)
-            fout.write(rows.tobytes())
+            if reuse:
+                wrote = np.frombuffer(fout.read(want * PSV_BYTES), dtype=np.uint8).reshape(-1, PSV_BYTES)
+                new = wrote[:, SCORE_OFFSET : SCORE_OFFSET + 2].copy().view("<i2").ravel()
+                rows[:, SCORE_OFFSET : SCORE_OFFSET + 2] = wrote[:, SCORE_OFFSET : SCORE_OFFSET + 2]
+                if not np.array_equal(rows, wrote):
+                    raise ValueError(f"書きかけの局面が入力と違う: {dst} の {done:,}件目から")
+            else:
+                new = to_score(labeler(rows), scale)
+                rows[:, SCORE_OFFSET : SCORE_OFFSET + 2] = new.astype("<i2").view(np.uint8).reshape(-1, 2)
+                fout.seek(done * PSV_BYTES)
+                fout.write(rows.tobytes())
+                fout.flush()
             x = old.astype(np.float64)
             y = new.astype(np.float64)
             n += len(x)
@@ -91,7 +109,7 @@ def relabel(
                 progress(done)
             now = time.time()
             if now - last >= 60:
-                rate = done / (now - started)
+                rate = max(done - kept, 0) / (now - started)
                 eta = (total - done) / rate if rate > 0 else float("inf")
                 report(f"{done:,}/{total:,} 局面 {rate:,.0f} 局面/秒 残り {eta / 3600:.1f} 時間")
                 last = now
@@ -103,7 +121,7 @@ def relabel(
     return {
         "positions": done,
         "seconds": round(elapsed, 1),
-        "positions_per_second": round(done / elapsed) if elapsed > 0 else 0,
+        "positions_per_second": round((done - kept) / elapsed) if elapsed > 0 else 0,
         "scale": scale,
         "corr_old_new": round(corr, 4),
         "mean_abs_old": round(abs_x / n, 1) if n else 0.0,
@@ -182,8 +200,8 @@ def relabel_in_place(
     }
     if prog.is_file():
         before = json.loads(prog.read_text(encoding="utf-8"))
-        keys = ("labeler", "model", "scale", "start", "count")
-        if any(before.get(k) != state[k] for k in keys):
+        keys = ("labeler", "model", "precision", "scale", "start", "count")
+        if any(before.get(k) != state.get(k) for k in keys):
             raise ValueError(
                 f"進み具合の記録と条件が違う: {prog}\n前回: "
                 + ", ".join(f"{k}={before.get(k)}" for k in keys)
@@ -265,15 +283,81 @@ def auto_device() -> str:
     return "cpu"
 
 
+# CUDAでの推論のバッチ。L4の実測で256が1024より2割速かった（2026-12-14）
+CUDA_INFER_BATCH = 256
+
+
+def logit_model(model: Path, precision: str) -> bytes:
+    """勝率の出力を、最後のsigmoidの手前の値に付け替えたONNXを返す。
+
+    fp16のままsigmoidを通すと、勝率が1に近い局面が1へ張り付き、評価値が
+    最大2,360ずれた。手前の値をfp32で受け取れば、平均2.8、最大24に収まる。
+    """
+    import onnx
+
+    m = onnx.load(str(model))
+    last = next(n for n in m.graph.node if "output_value" in n.output)
+    if last.op_type != "Sigmoid":
+        raise RuntimeError(f"output_value の手前がSigmoidではない: {last.op_type}")
+    logit = last.input[0]
+    m.graph.node.remove(last)
+    del m.graph.output[:]
+    m.graph.output.append(onnx.helper.make_tensor_value_info(logit, onnx.TensorProto.FLOAT, [None, 1]))
+    if precision == "fp16":
+        import warnings
+
+        from onnxconverter_common import float16
+
+        with warnings.catch_warnings():
+            # 1e-7未満の重みを丸めるたびに警告が出る
+            warnings.simplefilter("ignore")
+            m = float16.convert_float_to_float16(m, keep_io_types=True)
+    return m.SerializeToString()
+
+
+def prefetched(make: Callable[[int], object], count: int, ahead: int = 8):
+    """make(0)…make(count-1) を別スレッドで先に作り、順に返す。作る側の例外は受け取る側で投げる。"""
+    q: queue.Queue = queue.Queue(maxsize=ahead)
+    stop = threading.Event()
+
+    def put(item) -> None:
+        while not stop.is_set():
+            try:
+                return q.put(item, timeout=0.5)
+            except queue.Full:
+                continue
+
+    def produce() -> None:
+        try:
+            for i in range(count):
+                if stop.is_set():
+                    return
+                put((make(i), None))
+        except BaseException as e:
+            put((None, e))
+
+    threading.Thread(target=produce, daemon=True).start()
+    try:
+        for _ in range(count):
+            item, error = q.get()
+            if error is not None:
+                raise error
+            yield item
+    finally:
+        stop.set()
+
+
 class DlshogiLabeler:
     """dlshogiのONNXで、手番側の勝率を返す。
 
     入力特徴はcshogiの `dlshogi.make_input_features` で作る（62+57面）。
-    出力の `output_value` はsigmoid済みの勝率で、手番側から見た値になる。
-    psvのscoreも手番側から見た値なので、向きの変換は要らない。
+    勝率は手番側から見た値になる。psvのscoreも手番側から見た値なので、
+    向きの変換は要らない。
+
+    CUDAでは小さいバッチに割って推論し、その間に次の入力特徴を先読みする。
     """
 
-    def __init__(self, model: Path, device: str | None = None):
+    def __init__(self, model: Path, device: str | None = None, precision: str = "fp32"):
         try:
             import cshogi
             import onnxruntime as ort
@@ -285,22 +369,43 @@ class DlshogiLabeler:
                 "整数へキャストする（Issue #556）"
             ) from e
         self.device = device or auto_device()
+        if precision == "fp16" and self.device != "cuda":
+            raise ValueError(f"fp16はcudaでだけ使える（いまは {self.device}）")
+        self.logit = precision == "fp16"
         options = ort.SessionOptions()
         options.log_severity_level = 3  # CoreMLの分割の警告を黙らせる。値には影響しない
+        if self.device == "cuda" and hasattr(ort, "preload_dlls"):
+            ort.preload_dlls()
+        providers = providers_for(self.device)
         self.session = ort.InferenceSession(
-            str(model), sess_options=options, providers=providers_for(self.device)
-        )
+            logit_model(model, precision) if self.logit else str(model),
+            sess_options=options, providers=providers,
+        )  # fmt: skip
+        want = providers[0] if isinstance(providers[0], str) else providers[0][0]
+        if self.session.get_providers()[0] != want:
+            # onnxruntimeは使えないプロバイダを黙って外し、CPUで走る
+            raise RuntimeError(f"{want} で動いていない: {self.session.get_providers()}")
+        self.infer_batch = CUDA_INFER_BATCH if self.device == "cuda" else None
         self.board = cshogi.Board()
         self.dlshogi = dlshogi
         self.f1 = dlshogi.FEATURES1_NUM
         self.f2 = dlshogi.FEATURES2_NUM
 
-    def __call__(self, records: np.ndarray) -> np.ndarray:
+    def _features(self, records: np.ndarray) -> dict:
         n = len(records)
         x1 = np.zeros((n, self.f1, 9, 9), dtype=np.float32)
         x2 = np.zeros((n, self.f2, 9, 9), dtype=np.float32)
         for k in range(n):
             self.board.set_psfen(records[k, :32])
             self.dlshogi.make_input_features(self.board, x1[k], x2[k])
-        out = self.session.run(["output_value"], {"input1": x1, "input2": x2})[0]
-        return out.reshape(-1)
+        return {"input1": x1, "input2": x2}
+
+    def __call__(self, records: np.ndarray) -> np.ndarray:
+        size = self.infer_batch or max(len(records), 1)
+        count = math.ceil(len(records) / size)
+        out = [
+            self.session.run(None if self.logit else ["output_value"], x)[0].reshape(-1)
+            for x in prefetched(lambda i: self._features(records[i * size : (i + 1) * size]), count)
+        ]
+        values = np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
+        return 1.0 / (1.0 + np.exp(-values.astype(np.float64))) if self.logit else values

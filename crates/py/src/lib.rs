@@ -12,6 +12,13 @@ use himawari_engine::nnue::{
 };
 use himawari_engine::nnue_io;
 
+/// 抽出は局面ごとに小さなVecをスレッドで作り、別のスレッドで捨てる。glibcのmallocでは
+/// この確保が競合し、スレッドを増やしても速くならない。12スレッドのVMで、抽出が
+/// 13万局面/秒から40万局面/秒になった（2026-12-15の実測）。macOSでは起きない。
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const SIGMOID_SCALE: f32 = 600.0;
 /// 評価値スケール。量子化を戻すのに使う
 const FV_SCALE: i32 = 16;

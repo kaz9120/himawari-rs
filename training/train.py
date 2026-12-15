@@ -631,6 +631,9 @@ def main():
 def _save_checkpoint(model, optimizer_dense, optimizer_ft,
                      scheduler_dense, scheduler_ft,
                      step, epoch, best_valid, best_step, samples, path):
+    # 書いている途中のファイルを読まれないよう、書き終えてから名前を付ける。
+    # 途中で落ちても前のチェックポイントが残る
+    part = f"{path}.part"
     torch.save({
         "model": model.state_dict(),
         "optimizer_dense": optimizer_dense.state_dict(),
@@ -642,7 +645,8 @@ def _save_checkpoint(model, optimizer_dense, optimizer_ft,
         "best_valid": best_valid,
         "best_step": best_step,
         "samples": samples,
-    }, path)
+    }, part)
+    os.replace(part, path)
 
 
 def _append_registry(args, data_desc, data_n, step, total_steps,

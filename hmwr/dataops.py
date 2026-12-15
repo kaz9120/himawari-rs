@@ -314,7 +314,14 @@ def add_parsers(ss: argparse._SubParsersAction) -> None:
         choices=("cpu", "coreml", "cuda"),
         help="推論のデバイス。省くと使えるものを選ぶ",
     )
-    t.add_argument("--batch", type=int, default=4096, metavar="N", help="推論のバッチ（既定 4096）")
+    t.add_argument(
+        "--precision",
+        choices=("fp32", "fp16"),
+        default="fp32",
+        help="推論の精度（既定 fp32）。fp16はcudaでだけ使える。L4で約1.5倍速く、"
+        "評価値のずれは平均2.4だった",
+    )
+    t.add_argument("--batch", type=int, default=4096, metavar="N", help="一度に読み書きする件数（既定 4096）")
     t.add_argument("--limit", type=int, metavar="N", help="先頭のこの件数だけ処理する")
     t.add_argument(
         "--in-place",
@@ -472,6 +479,11 @@ def run(op: Op, args: argparse.Namespace) -> int:
 
 def _part(out: Path) -> Path:
     return out.with_name(out.name + ".part")
+
+
+def part_record(part: Path) -> Path:
+    """書きかけの出力の作り方を控える場所。"""
+    return part.with_name(part.name + ".cond")
 
 
 def _produce(
@@ -677,7 +689,17 @@ def make_labeler(args: argparse.Namespace):
             f"モデルがない: {paths.rel(model)}\n"
             "配布元からライセンスに同意して取得し、この場所へ置く（Issue #556）"
         )
-    return dl_relabel.DlshogiLabeler(model, args.device)
+    try:
+        return dl_relabel.DlshogiLabeler(model, args.device, args.precision)
+    except ValueError as e:
+        raise proc.Fail(str(e), proc.USAGE) from e
+
+
+def _model_text(args: argparse.Namespace) -> str:
+    """条件の行に載せるモデル。fp32は前の記録と同じ行を保つために書かない。"""
+    if args.labeler == "rescale":
+        return ""
+    return f" --model {args.model}" + ("" if args.precision == "fp32" else f" --precision {args.precision}")
 
 
 def relabel_in_place(args: argparse.Namespace) -> int:
@@ -687,9 +709,11 @@ def relabel_in_place(args: argparse.Namespace) -> int:
     if args.inputs:
         raise proc.Fail("--in-place では --in を渡さない。書き換える名前だけを渡す", proc.USAGE)
     target = _train_psv(args.name)
-    model = "" if args.labeler == "rescale" else f" --model {args.model}"
+    model = _model_text(args)
     record = {"labeler": args.labeler, "model": args.model if args.labeler != "rescale" else None,
               "scale": args.scale}
+    if model and args.precision != "fp32":
+        record["precision"] = args.precision
     log = paths.log("relabel", args.name)
     if args.dry_run:
         rng = f"[{args.start}, {args.start + args.count})" if args.count else f"[{args.start}, 末尾)"
@@ -738,7 +762,7 @@ def relabel(args: argparse.Namespace) -> int:
     if args.in_place:
         return relabel_in_place(args)
     source = _single_input(args)
-    model = "" if args.labeler == "rescale" else f" --model {args.model}"
+    model = _model_text(args)
     record = [
         f"relabel --labeler {args.labeler}{model} --scale {args.scale:g}"
         f" --in {paths.rel(source)}"
@@ -753,6 +777,15 @@ def relabel(args: argparse.Namespace) -> int:
 
     def body(part: Path) -> dict:
         print(f"=== data relabel: {args.name} ===")
+        # 書きかけがあり、作り方が同じなら続きから書く
+        cond = part_record(part)
+        resume = (
+            part.is_file() and cond.is_file() and not args.force
+            and json.loads(cond.read_text(encoding="utf-8")) == record
+        )  # fmt: skip
+        if not resume:
+            part.unlink(missing_ok=True)
+            cond.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
         device = getattr(labeler, "device", None)
         if device:
             print(f"デバイス: {device}")
@@ -766,7 +799,7 @@ def relabel(args: argparse.Namespace) -> int:
             try:
                 stats = dl_relabel.relabel(
                     source, part, labeler, scale=args.scale, batch=args.batch, limit=args.limit,
-                    report=report, progress=beat.update,
+                    resume=resume, report=report, progress=beat.update,
                 )
             except BaseException as e:
                 beat.finish("failed", error=type(e).__name__)
@@ -776,6 +809,7 @@ def relabel(args: argparse.Namespace) -> int:
                 f"終了: {stats['positions']:,}局面 {stats['positions_per_second']:,}局面/秒 "
                 f"相関 {stats['corr_old_new']} 平均|score| {stats['mean_abs_old']}→{stats['mean_abs_new']}"
             )
+        cond.unlink()
         return stats
 
     return _produce(args, _train_psv(args.name), record, log, body, sources=[source], prepare=prepare)
