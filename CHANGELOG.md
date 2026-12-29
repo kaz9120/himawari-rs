@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.2](https://github.com/kaz9120/himawari-rs/compare/v0.62.1...v0.62.2) (2026-12-29)
+
+
+### その他の変更
+
+* hmwrのPR操作をREST APIへ替え、クラウドのセッションでも使えるようにする ([#1087](https://github.com/kaz9120/himawari-rs/issues/1087)) ([6894579](https://github.com/kaz9120/himawari-rs/commit/6894579926b78a6bcadc8752ed4154dab1a770f2))
+
 ## [0.62.1](https://github.com/kaz9120/himawari-rs/compare/v0.62.0...v0.62.1) (2026-12-15)
 
 
