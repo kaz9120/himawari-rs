@@ -292,15 +292,15 @@ def add_parsers(ss: argparse._SubParsersAction) -> None:
     t.add_argument(
         "--labeler",
         default="dlshogi",
-        choices=("dlshogi", "rescale"),
+        choices=("dlshogi", "aobazero", "rescale"),
         help="裏側のモデルの種類（既定 dlshogi）。rescale は推論せず、既存のscoreを "
         "scale/600 倍に縮める。スケールの水準を振るとき推論を1回で済ませる",
     )
     t.add_argument(
         "--model",
-        default=paths.rel(paths.dl_model()),
         metavar="パス",
-        help=f"モデルのファイル（既定 {paths.rel(paths.dl_model())}）",
+        help="モデルのファイル。省くと --labeler ごとの既定を使う"
+        f"（dlshogiは {paths.rel(paths.dl_model())}、aobazeroは {paths.rel(paths.dl_model('aobazero'))}）",
     )
     t.add_argument(
         "--scale",
@@ -683,23 +683,29 @@ def make_labeler(args: argparse.Namespace):
 
     if args.labeler == "rescale":
         return dl_relabel.RescaleLabeler()
-    model = paths.REPO / args.model
+    model = paths.REPO / relabel_model(args)
     if not model.is_file():
         raise proc.Fail(
             f"モデルがない: {paths.rel(model)}\n"
             "配布元からライセンスに同意して取得し、この場所へ置く（Issue #556）"
         )
     try:
-        return dl_relabel.DlshogiLabeler(model, args.device, args.precision)
+        cls = {"dlshogi": dl_relabel.DlshogiLabeler, "aobazero": dl_relabel.AobaZeroLabeler}[args.labeler]
+        return cls(model, args.device, args.precision)
     except ValueError as e:
         raise proc.Fail(str(e), proc.USAGE) from e
+
+
+def relabel_model(args: argparse.Namespace) -> str:
+    """付け直しに使うモデルの、リポジトリからのパス。"""
+    return args.model or paths.rel(paths.dl_model(args.labeler))
 
 
 def _model_text(args: argparse.Namespace) -> str:
     """条件の行に載せるモデル。fp32は前の記録と同じ行を保つために書かない。"""
     if args.labeler == "rescale":
         return ""
-    return f" --model {args.model}" + ("" if args.precision == "fp32" else f" --precision {args.precision}")
+    return f" --model {relabel_model(args)}" + ("" if args.precision == "fp32" else f" --precision {args.precision}")
 
 
 def relabel_in_place(args: argparse.Namespace) -> int:
@@ -710,7 +716,7 @@ def relabel_in_place(args: argparse.Namespace) -> int:
         raise proc.Fail("--in-place では --in を渡さない。書き換える名前だけを渡す", proc.USAGE)
     target = _train_psv(args.name)
     model = _model_text(args)
-    record = {"labeler": args.labeler, "model": args.model if args.labeler != "rescale" else None,
+    record = {"labeler": args.labeler, "model": relabel_model(args) if args.labeler != "rescale" else None,
               "scale": args.scale}
     if model and args.precision != "fp32":
         record["precision"] = args.precision

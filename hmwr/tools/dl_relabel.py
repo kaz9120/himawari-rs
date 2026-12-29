@@ -5,8 +5,8 @@
 `cp = scale × logit(p)` へ戻す。scaleを600から下げることは、推論側の
 `FV_SCALE` を上げることと、λの評価値部分では等価になる。
 
-推論の裏側は差し替えられる。いまはdlshogiのONNX（cshogiで入力特徴を作り、
-onnxruntimeで推論する）だけがある。cshogiとonnxruntimeは学習の依存には
+推論の裏側は差し替えられる。dlshogiとAobaZeroのONNXがあり、どちらもcshogiで
+入力特徴を作り、onnxruntimeで推論する。cshogiとonnxruntimeは学習の依存には
 入れず、使うときだけ読み込む。
 """
 
@@ -25,6 +25,7 @@ import numpy as np
 
 PSV_BYTES = 40
 SCORE_OFFSET = 32  # i16、リトルエンディアン
+PLY_OFFSET = 36  # game_ply（u16、リトルエンディアン）
 SCORE_LIMIT = 30000  # mateの飽和。旧psv relabelと揃えた値
 DEFAULT_SCALE = 600.0  # training/model.py の SIGMOID_SCALE
 EPS = 1e-6
@@ -390,6 +391,14 @@ class DlshogiLabeler:
         self.dlshogi = dlshogi
         self.f1 = dlshogi.FEATURES1_NUM
         self.f2 = dlshogi.FEATURES2_NUM
+        self._check_inputs()
+
+    def _check_inputs(self) -> None:
+        """モデルの入力の面数を、作る特徴と照合する。取り違えたモデルを推論の前に止める。"""
+        got = {i.name: i.shape[1] for i in self.session.get_inputs()}
+        want = {k: v.shape[1] for k, v in self._features(np.zeros((0, PSV_BYTES), dtype=np.uint8)).items()}
+        if got != want:
+            raise ValueError(f"モデルの入力の面数が合わない: モデル {got}、{type(self).__name__} {want}")
 
     def _features(self, records: np.ndarray) -> dict:
         n = len(records)
@@ -409,3 +418,60 @@ class DlshogiLabeler:
         ]
         values = np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
         return 1.0 / (1.0 + np.exp(-values.astype(np.float64))) if self.logit else values
+
+
+# AobaZeroの2つ目の入力の並び。持ち駒（歩18、他20）×2、王手、後手番、手数8段
+AOBA_HAND = 38
+AOBA_FEATURES2 = AOBA_HAND * 2 + 1 + 1 + 8
+AOBA_CHECK = AOBA_HAND * 2
+AOBA_WHITE = AOBA_CHECK + 1
+AOBA_PLY = AOBA_WHITE + 1
+DL_PAWN, AOBA_PAWN = 8, 18
+DL_HAND = DL_PAWN + 20
+
+
+def aoba_ply_plane(ply: int) -> int | None:
+    """手数の段（0〜7）。190手まではどの面も立てない。
+
+    配布元のエンジンは引き分けの手数に合わせて手数を引き伸ばすが、教師の局面には
+    引き分けの手数がないので、そのままの手数を使う。
+    """
+    return min((ply - 190) // 40, 7) if ply > 190 else None
+
+
+def aoba_features2(base: np.ndarray, pawns: tuple[int, int], white: bool, ply: int, out: np.ndarray) -> None:
+    """dlshogiの2つ目の入力baseから、AobaZeroの2つ目の入力をoutへ書く。outは0で渡す。
+
+    pawnsは持ち駒の歩の枚数で、(手番側, 相手側) の順。dlshogiの面は歩を8枚で打ち切る。
+    """
+    for side, n in enumerate(pawns):
+        src, dst = DL_HAND * side, AOBA_HAND * side
+        out[dst : dst + n] = 1
+        out[dst + AOBA_PAWN : dst + AOBA_HAND] = base[src + DL_PAWN : src + DL_HAND]
+    out[AOBA_CHECK] = base[DL_HAND * 2]
+    out[AOBA_WHITE] = white
+    plane = aoba_ply_plane(ply)
+    if plane is not None:
+        out[AOBA_PLY + plane] = 1
+
+
+class AobaZeroLabeler(DlshogiLabeler):
+    """AobaZero（2025年の選手権版）のONNXで、手番側の勝率を返す。
+
+    dlshogiを元にしたモデルで、1つ目の入力は同じ、2つ目の入力だけが違う。
+    """
+
+    def _features(self, records: np.ndarray) -> dict:
+        n = len(records)
+        x1 = np.zeros((n, self.f1, 9, 9), dtype=np.float32)
+        x2 = np.zeros((n, AOBA_FEATURES2, 9, 9), dtype=np.float32)
+        base = np.empty((self.f2, 9, 9), dtype=np.float32)
+        plies = records[:, PLY_OFFSET : PLY_OFFSET + 2].copy().view("<u2").ravel()
+        for k in range(n):
+            self.board.set_psfen(records[k, :32])
+            base.fill(0)
+            self.dlshogi.make_input_features(self.board, x1[k], base)
+            turn = self.board.turn
+            hands = self.board.pieces_in_hand
+            aoba_features2(base, (hands[turn][0], hands[1 - turn][0]), turn == 1, int(plies[k]), x2[k])
+        return {"input1": x1, "input2": x2}

@@ -237,3 +237,29 @@ def test_prefetched_keeps_order_and_raises():
 
     with pytest.raises(RuntimeError, match="落ちた"):
         list(dl_relabel.prefetched(broken, 5))
+
+
+def test_aoba_ply_plane_follows_the_40_ply_steps():
+    """190手まで0、230手まで1段目、470手まで7段目、それより後は8段目。"""
+    got = [dl_relabel.aoba_ply_plane(p) for p in (0, 190, 191, 229, 230, 469, 470, 600)]
+    assert got == [None, None, 0, 0, 1, 6, 7, 7]
+
+
+def test_aoba_features2_moves_the_dlshogi_planes():
+    base = np.zeros((57, 9, 9), dtype=np.float32)
+    base[0:8] = 1  # 手番側の歩（8枚で打ち切り）
+    base[8] = 1  # 手番側の香1枚
+    base[28:30] = 1  # 相手側の歩2枚
+    base[55] = 1  # 相手側の飛の2枚目
+    base[56] = 1  # 王手
+    out = np.zeros((dl_relabel.AOBA_FEATURES2, 9, 9), dtype=np.float32)
+    dl_relabel.aoba_features2(base, (11, 2), True, 200, out)
+    on = [i for i in range(len(out)) if out[i].all()]
+    assert on == [*range(11), 18, 38, 39, 75, 76, 77, 78]
+    assert out.sum() == len(on) * 81
+
+
+def test_cli_aobazero_uses_its_own_model(capsys):
+    argv = ["--dry-run", "data", "relabel", "t", "--in", "s", "--labeler", "aobazero"]
+    assert cli.main(argv) == proc.OK
+    assert "--labeler aobazero --model data/models/aobazero/20250407" in capsys.readouterr().out

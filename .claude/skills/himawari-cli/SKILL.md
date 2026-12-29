@@ -255,7 +255,8 @@ hmwr data rm <名前>...                               中間ファイルを消�
 `data quiet` は並列8で6,000万局面に2〜12分かかる。取り合いの多い局面ほど遅い。停止ファイルを持たないので、途中で止めたら最初からやり直す。`--limit` で先頭だけ試せる。並列数を変えると出力が変わる。
 
 `data relabel` はdlshogiのONNXで勝率を取り、`cp = scale × logit(p)` をscoreへ書く。
-モデルは配布元のライセンスに同意して `data/models/dlshogi/` へ置く。cshogiと
+モデルは配布元のライセンスに同意して `data/models/dlshogi/` へ置く。
+`--labeler aobazero` でAobaZeroのONNX（`data/models/aobazero/`）に替わる。M4 Proで約460局面/秒と、dlshogiの約5分の1の速さである。cshogiと
 onnxruntimeが要る。MacのCoreMLで約2,600局面/秒、1億局面に約11時間かかる。
 進み具合は `data/logs/relabel-<名前>.log` へ1分ごとに出る。
 
