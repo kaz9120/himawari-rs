@@ -133,7 +133,7 @@ hmwr ci wait <PR番号>
 hmwr pr merge <PR番号> --kind chore            # 棋力向上は --kind strength --sprt <名前>
 ```
 
-本文のファイルはスクラッチパッドに置き、リポジトリの中に置かない。`gh pr create --template` は使わない。
+本文のファイルはスクラッチパッドに置き、リポジトリの中に置かない。PRの作成とマージは、クラウドでも動く `hmwr pr` で行う。
 
 コミットの型でrelease-pleaseがバージョンを決める。`Cargo.toml` は触らない。
 

@@ -143,8 +143,8 @@ hmwr pr merge <PR番号> --kind strength --sprt <名前>
 
 squashで入る本文を組み立てて、3つを確かめる。`.result` がH1であること、
 本文の最後の段落に結果と一致する `SPRT:` トレーラがあること、入れ子の
-半角括弧がないことである。通ったら `gh pr merge --squash --delete-branch` を
-呼ぶ。複数コミットの
+半角括弧がないことである。通ったらsquashでマージし、
+GitHubのブランチを消す。複数コミットの
 squashでは、トレーラは最後のコミットに置く。前のコミットに置くと最後の段落に
 来ない。
 

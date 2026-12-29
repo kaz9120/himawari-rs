@@ -1,10 +1,8 @@
 """PRの作成とマージを検証する。GitHubには触らない。"""
 
-import json
-
 import pytest
 
-from hmwr import cli, proc, sprt_log
+from hmwr import cli, github, proc, sprt_log
 from hmwr.commands import pr
 
 
@@ -34,7 +32,20 @@ def test_a_complete_body_reaches_gh(tmp_path, capsys):
     argv = ["--dry-run", "pr", "create", "--kind", "chore", "--body-file", str(body)]
     assert cli.main([*argv, "--title", "chore: x", "--draft"]) == proc.OK
     out = capsys.readouterr().out
-    assert "gh pr create --title chore: x --body-file" in out and "--draft" in out
+    assert "gh api repos/kaz9120/himawari-rs/pulls -f title=chore: x" in out
+    assert "base=main" in out and "draft=true" in out
+
+
+def test_an_unpushed_branch_is_refused(monkeypatch, tmp_path, capsys):
+    """古い中身のままPRを作らない。"""
+    body = tmp_path / "body.md"
+    body.write_text(pr.skeleton("chore"), encoding="utf-8")
+    answers = {"branch": "fix/x", "ls-remote": "old\trefs/heads/fix/x", "rev-parse": "new"}
+    monkeypatch.setattr(proc, "git", lambda *a: answers[a[0]])
+    monkeypatch.setattr(proc, "run", lambda *a, **kw: pytest.fail("PRを作った"))
+    argv = ["pr", "create", "--kind", "chore", "--title", "chore: x", "--body-file", str(body)]
+    assert cli.main(argv) == proc.RUNTIME
+    assert "pushされていない" in capsys.readouterr().err
 
 
 def test_the_title_needs_a_conventional_type(tmp_path):
@@ -60,9 +71,10 @@ def _pr(*commits, title="feat: x", checks=("SUCCESS",)):
         "title": title,
         "state": "OPEN",
         "isDraft": False,
-        "headRefOid": "abc",
+        "sha": "abc",
+        "branch": "fix/x",
         "commits": [{"messageHeadline": h, "messageBody": b} for h, b in commits],
-        "statusCheckRollup": [{"conclusion": c} for c in checks],
+        "checks": list(checks),
     }
 
 
@@ -138,19 +150,71 @@ def test_the_expected_trailer_matches_what_the_log_writes(hyp):
     ],
 )
 def test_ci_must_be_green(checks, green):
-    assert pr.ci_green(_pr(("fix: a", ""), checks=checks)) is green
+    assert (github.verdict(list(checks)) is True) is green
 
 
 def test_dry_run_checks_but_does_not_merge(monkeypatch, capsys):
     data = _pr(("fix: a", "本文 (clip(a)) だめ"))
-    monkeypatch.setattr(proc, "capture_code", lambda argv, **kw: (0, json.dumps(data), ""))
+    monkeypatch.setattr(pr, "read", lambda number: data)
     assert cli.main(["--dry-run", "pr", "merge", "9", "--kind", "chore"]) == proc.JUDGE
     assert "入れ子の半角括弧" in capsys.readouterr().err
 
     data["commits"][0]["messageBody"] = "本文"
     assert cli.main(["--dry-run", "pr", "merge", "9", "--kind", "chore"]) == proc.OK
     out = capsys.readouterr().out
-    assert "[dry-run] gh pr merge 9 --squash --delete-branch --match-head-commit abc" in out
+    assert "[dry-run] gh api -X PUT repos/kaz9120/himawari-rs/pulls/9/merge" in out
+    assert "merge_method=squash -f sha=abc" in out
+
+
+def _api(monkeypatch, replies):
+    """endpointの前方一致で、GitHubの応答を差し替える。"""
+    monkeypatch.setattr(
+        github, "rows", lambda path, jq=".[]": next(v for k, v in replies.items() if path.startswith(k))
+    )
+
+
+def _pull(**kw):
+    repo = {"full_name": "o/r"}
+    head = {"ref": "fix/x", "sha": "abc", "repo": repo}
+    return {
+        "number": 9, "title": "t", "state": "open", "merged": False, "draft": False,
+        "commits": 1, "head": head, "base": {"repo": repo}, **kw,
+    }  # fmt: skip
+
+
+def test_read_splits_the_commit_message_and_joins_both_kinds_of_checks(monkeypatch):
+    _api(monkeypatch, {
+        "pulls/9/commits": [{"commit": {"message": "fix: a\n\n本文\n"}}],
+        "pulls/9": [_pull()],
+        "commits/abc/check-runs": [{"status": "completed", "conclusion": "success"}],
+        "commits/abc/status": [{"state": "pending"}],
+    })  # fmt: skip
+    got = pr.read(9)
+    assert got["commits"] == [{"messageHeadline": "fix: a", "messageBody": "本文"}]
+    assert got["state"] == "OPEN" and got["branch"] == "fix/x"
+    assert got["checks"] == ["SUCCESS", ""]
+
+
+def test_a_fork_branch_is_not_deleted_and_missing_commits_stop(monkeypatch):
+    replies = {
+        "pulls/9/commits": [{"commit": {"message": "fix: a"}}],
+        "pulls/9": [_pull(head={"ref": "main", "sha": "abc", "repo": {"full_name": "x/r"}})],
+        "commits/abc": [],
+    }
+    _api(monkeypatch, replies)
+    assert pr.read(9)["branch"] is None
+    replies["pulls/9"] = [_pull(commits=2)]
+    with pytest.raises(proc.Fail):
+        pr.read(9)
+
+
+def test_rows_reads_every_line_and_raises_with_stderr(monkeypatch):
+    monkeypatch.setattr(proc, "capture_code", lambda argv, **kw: (0, '{"a":1}\n{"a":2}\n', ""))
+    assert github.rows("pulls") == [{"a": 1}, {"a": 2}]
+    monkeypatch.setattr(proc, "capture_code", lambda argv, **kw: (1, "", "届かない\n"))
+    with pytest.raises(proc.Fail) as e:
+        github.rows("pulls")
+    assert "届かない" in str(e.value)
 
 
 def test_strength_requires_the_sprt_name():
@@ -160,7 +224,7 @@ def test_strength_requires_the_sprt_name():
 def test_body_file_replaces_the_squash_body(monkeypatch, capsys, tmp_path):
     """コミットの多いブランチは、本文をファイルで渡せる。渡した本文も同じ検査にかける。"""
     data = _pr(("fix: a", "古い本文 (clip(a)) だめ"), ("fix: b", "本文"), title="fix: x")
-    monkeypatch.setattr(proc, "capture_code", lambda argv, **kw: (0, json.dumps(data), ""))
+    monkeypatch.setattr(pr, "read", lambda number: data)
     body = tmp_path / "body.md"
     body.write_text("まとめた本文\n", encoding="utf-8")
     argv = ["--dry-run", "pr", "merge", "9", "--kind", "chore", "--body-file", str(body)]

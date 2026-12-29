@@ -327,7 +327,8 @@ hmwr pr merge <PR番号> --kind strength --sprt <名前>
 `pr merge` はsquashで入る件名と本文を組み立て、入れ子の半角括弧を検査する。
 strengthでは `data/sprt/<名前>.result` がH1であることと、本文の最後の段落に
 結果と一致する `SPRT:` トレーラがあることも確かめる。CIが緑でなければ止める。
-通ったら `gh pr merge --squash --delete-branch` を呼ぶ。`--dry-run` は検査だけ行う。
+通ったらsquashでマージし、GitHubのブランチを消す。手元のブランチは残る。`--dry-run` は検査だけ行う。
+`hmwr` はPRをREST APIで操作する。クラウドのセッションでは `gh pr` が403になるので使わない。
 
 本文にテンプレートの見出しが揃っていなければ、PRは作られない。本文のファイルは
 スクラッチパッドに置く。リポジトリの中に置くとコミットへ紛れる。
