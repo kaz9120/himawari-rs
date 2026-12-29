@@ -14,7 +14,7 @@ import json
 import shutil
 import time
 
-from .. import config, heartbeat, paths, proc, sprt_log
+from .. import config, github, heartbeat, paths, proc, sprt_log
 
 RESULT_KEYS = ("decision", "elo", "ci_low", "ci_high", "games", "llr", "finished_at")
 RECENT = 10
@@ -50,13 +50,6 @@ def _results() -> dict:
     return {"matches": matches, "nets": nets}
 
 
-def _gh(*args: str) -> str:
-    code, out, err = proc.capture_code(["gh", *args])
-    if code != proc.OK:
-        raise proc.Fail(f"ghが失敗した: gh {' '.join(args)}\n{err.strip()}")
-    return out
-
-
 def _resources(use_github: bool) -> dict:
     # data/ が別のボリュームにあってもそちらを測る。無い作業ツリーでは根で測る
     data = paths.WORK / "data"
@@ -68,8 +61,10 @@ def _resources(use_github: bool) -> dict:
     }
     if use_github:
         try:
-            raw = _gh("pr", "list", "--state", "open", "--json", "number,title,isDraft,headRefName")
-            out["open_prs"] = json.loads(raw)
+            out["open_prs"] = [
+                {"number": p["number"], "title": p["title"], "isDraft": p["draft"], "headRefName": p["head"]["ref"]}
+                for p in github.rows("pulls?state=open&per_page=100")
+            ]
         except proc.Fail as e:
             out["error"] = str(e).splitlines()[0]
     return out
