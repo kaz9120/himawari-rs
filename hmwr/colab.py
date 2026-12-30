@@ -43,6 +43,10 @@ class NoCapacity(proc.Fail):
     """GPUの空きがない。待てば借りられることがある。"""
 
 
+class Unreachable(proc.Fail):
+    """Colabへつながらない。VMがあるかどうかは分からない。"""
+
+
 class Lost(proc.Fail):
     """VMが消えた。新しいVMでやり直せる。"""
 
@@ -100,7 +104,7 @@ class Vm:
     def exists(self) -> bool:
         code, out, err = self.cli("sessions")
         if code != 0:
-            raise proc.Fail(f"Colabへつながらない。`{' '.join(CLI)} usage` でログインを確かめる\n{err.strip()}")
+            raise Unreachable(f"Colabへつながらない。`{' '.join(CLI)} usage` でログインを確かめる\n{err.strip()}")
         return f"[{self.session}]" in out.decode("utf-8", "replace") + err
 
     def create(self, gpu: str) -> None:
@@ -112,9 +116,19 @@ class Vm:
             raise kind(f"{gpu}のVMを借りられない\n{detail}")
 
     def stop(self) -> None:
-        self.cli("stop", "-s", self.session)
-        if self.exists():
-            raise proc.Fail(f"VMが止まっていない: {self.session}。`hmwr colab down` をもう一度流す")
+        """VMを止める。残すとCUが減り続けるので、止まったと確かめられるまでやり直す。"""
+        why = ""
+        for attempt in range(RETRIES):
+            if attempt:
+                time.sleep(min(10 * attempt, 30))
+            self.cli("stop", "-s", self.session)
+            try:
+                if not self.exists():
+                    return
+                why = ""
+            except Unreachable as e:
+                why = f"\n{e}"
+        raise proc.Fail(f"VMが止まったと確かめられない: {self.session}。`hmwr colab down` をもう一度流す{why}")
 
     def usage(self) -> str:
         _, out, _ = self.cli("usage")

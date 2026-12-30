@@ -16,12 +16,14 @@ import sys
 import time
 
 from .. import colab, config, dataops, heartbeat, paths, proc
-from ..colab import Item, Job, Lost, NoCapacity, Vm
+from ..colab import Item, Job, Lost, NoCapacity, Unreachable, Vm
 from . import net
 
 GPUS = ("T4", "L4", "G4", "A100", "H100", "cpu")
 POLL = 60
 CAPACITY_POLL = 300
+# 空きがない以外の理由で続けて断られたら、待っても借りられないとみなす回数
+REFUSALS = 3
 # 手元がスリープや圏外のあいだも、ジョブはVMで走り続ける。つながるまで待つ上限
 OFFLINE_LIMIT = 6 * 3600
 
@@ -183,15 +185,38 @@ def _job_log(job: Job):
 
 
 def _rent(vm: Vm, args: argparse.Namespace, beat) -> None:
+    """VMを借りる。空きがない間と通信が切れている間は、上限まで待つ。
+
+    借りる要求が通ったのに返事だけを失うことがある。諦めるときは、残ったVMを止める。
+    """
+    try:
+        _wait_for_vm(vm, args, beat)
+    except proc.Fail as e:
+        try:
+            vm.stop()
+        except proc.Fail as left:
+            raise proc.Fail(f"{e}\n{left}") from e
+        raise
+
+
+def _wait_for_vm(vm: Vm, args: argparse.Namespace, beat) -> None:
     started = time.time()
+    refused = 0
     beat.update(detail={"stage": "GPU待ち"}, force=True)
     while True:
         try:
-            return vm.create(args.gpu)
-        except NoCapacity as e:
-            if time.time() - started >= args.wait_gpu * 60:
+            # 前の回の要求が通っていれば、それを使う
+            if not vm.exists():
+                vm.create(args.gpu)
+            return
+        except proc.Fail as e:
+            waitable = isinstance(e, (NoCapacity, Unreachable))
+            refused = 0 if waitable else refused + 1
+            if refused >= REFUSALS or time.time() - started >= args.wait_gpu * 60:
                 raise
-            vm.report(f"{str(e).splitlines()[0]}（空きなし）。{CAPACITY_POLL // 60}分後に試す")
+            lines = str(e).splitlines()
+            why = "空きなし" if isinstance(e, NoCapacity) else lines[-1]
+            vm.report(f"{lines[0]}（{why}）。{CAPACITY_POLL // 60}分後に試す")
             time.sleep(CAPACITY_POLL)
 
 
