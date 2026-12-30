@@ -9,6 +9,12 @@ name: Release
 # scripts/build-pgo.sh と同じ3段で、各ターゲットのrunner上で計測用
 # ビルド→ベンチ4局面の走行→profile-useの再ビルドを行う。学習走行の
 # 評価関数はネット配布リリースから取得する。
+#
+# 1つの環境のビルドが失敗しても、できたzipは添付する。macOSのランナーを
+# 確保できず、v0.62.2〜v0.62.5は全環境のzipが付かなかった。欠けがあれば
+# releaseジョブが失敗し、足りない環境の名前を出す。runの「Re-run failed jobs」で、
+# 失敗した環境だけをビルドし直して添付できる。
+#
 # workflow_dispatchは、tagを省くとタグなしの動作確認で、Releaseへ添付しない。
 # tagを渡すと、そのタグのコードをいまのワークフローでビルドして、そのReleaseへ
 # 添付する。ランナーの廃止などで添付に失敗した版を出し直すときに使う。
@@ -114,7 +120,8 @@ jobs:
         shell: bash
         run: |
           cp "target/release/${{ matrix.bin }}" .
-          python3 -m zipfile -c "himawari-${TAG}-${{ matrix.name }}.zip" "${{ matrix.bin }}"
+          # 動作確認ではTAGがブランチ名になる。スラッシュはパスの区切りになるので替える
+          python3 -m zipfile -c "himawari-${TAG//\//-}-${{ matrix.name }}.zip" "${{ matrix.bin }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.name }}
@@ -122,8 +129,9 @@ jobs:
 
   release:
     needs: build
-    # workflow_dispatchの動作確認（tagなし）ではReleaseへ添付しない
-    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+    # ランナーを確保できないとbuildの結果はcancelledになる。failureと合わせて
+    # 拾うため、結果を問わず走らせる
+    if: always()
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -133,7 +141,23 @@ jobs:
           merge-multiple: true
       # release-pleaseが作ったリリースへ添付する。
       # bodyを渡さないので、生成済みのリリースノートはそのまま残る。
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      # workflow_dispatchの動作確認（tagなし）では添付しない
+      - if: (startsWith(github.ref, 'refs/tags/') || inputs.tag != '') && hashFiles('himawari-*.zip') != ''
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ env.TAG }}
           files: himawari-*.zip
+      # 環境を足したら、buildのmatrixと合わせてここへも足す（tests/test_release_workflow.py が照合する）
+      - name: Check missing zips
+        env:
+          EXPECTED: linux-x64-avx2 linux-x64-sse42 windows-x64-avx2 windows-x64-sse42 macos-arm64
+        run: |
+          missing=""
+          for name in $EXPECTED; do
+            [ -f "himawari-${TAG//\//-}-${name}.zip" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::${TAG} に足りないzip:${missing}。Re-run failed jobs で作り直せる"
+            exit 1
+          fi
+          echo "${TAG} のzipは全部そろっている"
