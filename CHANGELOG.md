@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.62.5](https://github.com/kaz9120/himawari-rs/compare/v0.62.4...v0.62.5) (2026-12-30)
+
+
+### その他の変更
+
+* ColabのVMの数の上限で断られたときも空きを待つ ([#1104](https://github.com/kaz9120/himawari-rs/issues/1104)) ([0118319](https://github.com/kaz9120/himawari-rs/commit/0118319f2f40b748ef612d696f0e51104ab0eada))
+* Colabの学習を hmwr job で積めるようにする ([#1101](https://github.com/kaz9120/himawari-rs/issues/1101)) ([995ce85](https://github.com/kaz9120/himawari-rs/commit/995ce852405500702b352e1387aab6123af333da))
+
 ## [0.62.4](https://github.com/kaz9120/himawari-rs/compare/v0.62.3...v0.62.4) (2026-12-30)
 
 
