@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.62.8](https://github.com/kaz9120/himawari-rs/compare/v0.62.7...v0.62.8) (2026-12-30)
+
+
+### その他の変更
+
+* NPSの比較を待ち行列に積めるようにする ([#1113](https://github.com/kaz9120/himawari-rs/issues/1113)) ([a863d7a](https://github.com/kaz9120/himawari-rs/commit/a863d7ad3d6d44c0d60f7899ff582e8454e7130d))
+
+## [0.62.7](https://github.com/kaz9120/himawari-rs/compare/v0.62.6...v0.62.7) (2026-12-30)
+
+
+### その他の変更
+
+* Colabの空き待ちで通信が切れてもVMを残さない ([#1110](https://github.com/kaz9120/himawari-rs/issues/1110)) ([b0d7e79](https://github.com/kaz9120/himawari-rs/commit/b0d7e798b7d3f21ee3649852505ba4831011fea4))
+
+## [0.62.6](https://github.com/kaz9120/himawari-rs/compare/v0.62.5...v0.62.6) (2026-12-30)
+
+
+### その他の変更
+
+* floodgateにつながらないとき、レートの取得をやり直す ([#1105](https://github.com/kaz9120/himawari-rs/issues/1105)) ([a0521c7](https://github.com/kaz9120/himawari-rs/commit/a0521c75d1573d22b268cf0cd16f3e2cba716995))
+
+## [0.62.5](https://github.com/kaz9120/himawari-rs/compare/v0.62.4...v0.62.5) (2026-12-30)
+
+
+### その他の変更
+
+* ColabのVMの数の上限で断られたときも空きを待つ ([#1104](https://github.com/kaz9120/himawari-rs/issues/1104)) ([0118319](https://github.com/kaz9120/himawari-rs/commit/0118319f2f40b748ef612d696f0e51104ab0eada))
+* Colabの学習を hmwr job で積めるようにする ([#1101](https://github.com/kaz9120/himawari-rs/issues/1101)) ([995ce85](https://github.com/kaz9120/himawari-rs/commit/995ce852405500702b352e1387aab6123af333da))
+
+## [0.62.4](https://github.com/kaz9120/himawari-rs/compare/v0.62.3...v0.62.4) (2026-12-30)
+
+
+### その他の変更
+
+* M6のスーパーコアと高性能コアを合わせて数える ([#1095](https://github.com/kaz9120/himawari-rs/issues/1095)) ([fcabb8d](https://github.com/kaz9120/himawari-rs/commit/fcabb8d02fb60f4cbf9c481091ca378a199e5d6b))
+
+## [0.62.3](https://github.com/kaz9120/himawari-rs/compare/v0.62.2...v0.62.3) (2026-12-30)
+
+
+### その他の変更
+
+* 実験専用機に対局を積む hmwr job を足す ([#1092](https://github.com/kaz9120/himawari-rs/issues/1092)) ([c23c0e2](https://github.com/kaz9120/himawari-rs/commit/c23c0e2b24bf269d443bc52e75c02e4534df638c))
+
+## [0.62.2](https://github.com/kaz9120/himawari-rs/compare/v0.62.1...v0.62.2) (2026-12-29)
+
+
+### その他の変更
+
+* hmwrのPR操作をREST APIへ替え、クラウドのセッションでも使えるようにする ([#1087](https://github.com/kaz9120/himawari-rs/issues/1087)) ([6894579](https://github.com/kaz9120/himawari-rs/commit/6894579926b78a6bcadc8752ed4154dab1a770f2))
+
 ## [0.62.1](https://github.com/kaz9120/himawari-rs/compare/v0.62.0...v0.62.1) (2026-12-15)
 
 

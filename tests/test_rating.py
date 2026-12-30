@@ -1,7 +1,9 @@
 """floodgateのレートの読み取りを検証する。通信はしない。"""
 
 import datetime
+import io
 import os
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -43,6 +45,46 @@ def test_markdown_shows_the_window_and_the_change_over_it():
     assert "2026-09-18 時点: 日毎 **3611**（2026-09-17から+1）、2週間 **3866**（-7）" in text
     assert "| 2026-09-16 |" not in text
     assert "| 2026-09-18 | 3611 | 3866 |" in text
+
+
+def serve(monkeypatch, *replies):
+    """urlopenの返事を順に決める。例外は投げ、bytesは中身として返す。待った秒数を返す。"""
+    left, slept = list(replies), []
+
+    def urlopen(request, timeout):
+        reply = left.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return io.BytesIO(reply)
+
+    monkeypatch.setattr(rating.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(rating.time, "sleep", slept.append)
+    return slept
+
+
+def test_fetch_retries_a_timeout(monkeypatch):
+    slept = serve(monkeypatch, urllib.error.URLError("timed out"), TimeoutError("read"), b"ok")
+    assert rating.fetch("https://example.com/a.csv") == "ok"
+    assert slept == list(rating.RETRY_WAITS)
+
+
+def test_fetch_gives_up_after_the_last_retry(monkeypatch):
+    tries = len(rating.RETRY_WAITS) + 1
+    slept = serve(monkeypatch, *[urllib.error.URLError("timed out")] * tries)
+    with pytest.raises(proc.Fail, match="timed out"):
+        rating.fetch("https://example.com/a.csv")
+    assert slept == list(rating.RETRY_WAITS)
+
+
+@pytest.mark.parametrize("code", [404, 500])
+def test_fetch_does_not_retry_an_answer_from_the_server(monkeypatch, code):
+    slept = serve(monkeypatch, urllib.error.HTTPError("u", code, "x", None, None))
+    if code == 404:
+        assert rating.fetch("https://example.com/a.csv") is None
+    else:
+        with pytest.raises(proc.Fail):
+            rating.fetch("https://example.com/a.csv")
+    assert slept == []
 
 
 def test_the_command_fetches_both_series(monkeypatch, capsys):

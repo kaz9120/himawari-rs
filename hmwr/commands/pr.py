@@ -1,20 +1,18 @@
 """PRを非対話で作る。
 
-`gh pr create --template` はエディタを開く前提で、`--body-file` と併用できない。
-エージェントは非対話で走るので、テンプレートの中身を本文へ手で書き写していた。
-ここでは、本文にテンプレートの見出しが揃っていることを確かめてから `gh` を呼ぶ。
+本文にテンプレートの見出しが揃っていることを確かめてからGitHubを呼ぶ。
 **種別ごとの記入欄を飛ばせない形にすることが目的である。**
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import tempfile
 from pathlib import Path
 
-from .. import paths, proc, sprt_log
+from .. import github, paths, proc, sprt_log
+from . import job
 
 KINDS = {"chore": "その他", "strength": "棋力向上"}
 FRONT_MATTER_RE = re.compile(r"\A---\n.*?\n---\n", re.S)
@@ -51,9 +49,9 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         "merge",
         help="squashの本文とSPRTの結果を検査してからマージする",
         description="squashで入るコミットの件名と本文を組み立て、入れ子の半角括弧を検査する。"
-        "strengthなら data/sprt/<名前>.result がH1で、本文の SPRT: トレーラが結果と"
-        "一致することも確かめる。CIが緑で、全部通ったら gh pr merge --squash "
-        "--delete-branch を呼ぶ。--dry-run では検査だけ行い、マージしない。",
+        "strengthなら data/sprt/<名前>.result（無ければジョブのIssueの結果）がH1で、本文の SPRT: トレーラが結果と"
+        "一致することも確かめる。CIが緑で、全部通ったらsquashでマージし、GitHubのブランチを"
+        "消す。手元のブランチは残す。--dry-run では検査だけ行い、マージしない。",
     )
     t.add_argument("number", type=int, metavar="PR番号")
     t.add_argument("--kind", required=True, choices=sorted(KINDS), help="chore / strength")
@@ -105,17 +103,30 @@ def create(args: argparse.Namespace) -> int:
     if not re.match(r"^(feat|fix|docs|chore)(\(.+\))?!?: ", args.title):
         raise proc.Fail("件名は feat: / fix: / docs: / chore: のどれかで始める", proc.USAGE)
 
-    argv = ["gh", "pr", "create", "--title", args.title, "--body-file", str(body_file)]
-    if args.draft:
-        argv.append("--draft")
+    branch = proc.git("branch", "--show-current")
+    if not args.dry_run:
+        _check_pushed(branch)
+    argv = [
+        "gh", "api", github.endpoint("pulls"), "-f", f"title={args.title}",
+        "-f", f"head={branch}", "-f", "base=main", "-F", f"body=@{body_file}",
+        "-F", f"draft={'true' if args.draft else 'false'}", "-q", ".html_url",
+    ]  # fmt: skip
     return proc.run(argv, dry_run=args.dry_run)
+
+
+def _check_pushed(branch: str) -> None:
+    """手元の先端がGitHubにあることを確かめる。古い中身でPRを作らないためである。"""
+    if branch in ("", "main"):
+        raise proc.Fail("PRを作るブランチへ移ってから実行する", proc.USAGE)
+    pushed = proc.git("ls-remote", "origin", f"refs/heads/{branch}").split("\t")[0]
+    if pushed != proc.git("rev-parse", "HEAD"):
+        raise proc.Fail(f"手元の先端がpushされていない。先に git push -u origin {branch} を実行する")
 
 
 # --- マージ ------------------------------------------------------------
 
 # release-please のパーサは入れ子の半角括弧で失敗し、その回のリリースが黙って止まる
 NESTED_PARENS_RE = re.compile(r"\([^()]*\(")
-CI_PASS = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 
 
 def squash_message(pr: dict) -> tuple[str, str]:
@@ -178,28 +189,34 @@ def problems(kind: str, subject: str, body: str, result: dict[str, str] | None) 
     return found
 
 
-def ci_green(pr: dict) -> bool:
-    """全チェックが成功か省略で終わっていればTrue。1件も無いならFalse。"""
-    checks = pr.get("statusCheckRollup") or []
-    if not checks:
-        return False
-    for c in checks:
-        state = c.get("conclusion") or c.get("state") or ""
-        if state.upper() not in CI_PASS:
-            return False
-    return True
+def read(number: int) -> dict:
+    """マージの検査に要るものを読む。"""
+    pull = github.pull(number)
+    commits = []
+    for c in github.rows(f"pulls/{number}/commits?per_page=100"):
+        head, _, rest = c["commit"]["message"].partition("\n")
+        commits.append({"messageHeadline": head, "messageBody": rest.strip()})
+    if len(commits) != pull["commits"]:
+        # APIが返すのは250件まで。欠けた本文でマージしない
+        raise proc.Fail(f"コミットを全部読めない: {len(commits)} / {pull['commits']}件")
+    head = pull["head"]
+    ours = head["repo"] is not None and head["repo"]["full_name"] == pull["base"]["repo"]["full_name"]
+    return {
+        "number": pull["number"],
+        "title": pull["title"],
+        "state": "MERGED" if pull["merged"] else pull["state"].upper(),
+        "isDraft": pull["draft"],
+        "sha": head["sha"],
+        "branch": head["ref"] if ours else None,
+        "commits": commits,
+        "checks": github.check_states(head["sha"]),
+    }
 
 
 def merge(args: argparse.Namespace) -> int:
     if args.kind == "strength" and not args.sprt:
         raise proc.Fail("--kind strength には --sprt <名前> が要る", proc.USAGE)
-    fields = "number,title,state,isDraft,headRefOid,commits,statusCheckRollup"
-    code, out, err = proc.capture_code(
-        ["gh", "pr", "view", str(args.number), "--json", fields]
-    )
-    if code != proc.OK:
-        raise proc.Fail(f"PR#{args.number} を読めない: {err.strip()}")
-    pr = json.loads(out)
+    pr = read(args.number)
 
     if pr["state"] != "OPEN":
         raise proc.Fail(f"PR#{args.number} は {pr['state']} で、マージできない", proc.JUDGE)
@@ -211,6 +228,9 @@ def merge(args: argparse.Namespace) -> int:
         path = paths.SPRT / f"{args.sprt}.result"
         if path.is_file():
             result = sprt_log.read_result(path)
+        else:
+            # 対局は実験専用機で走る。結果はジョブのIssueにある
+            result = job.result_of(args.sprt)
     subject, body = squash_message(pr)
     if args.body_file:
         # 研究ブランチは数十件のコミットを持つ。全部をつなげた本文は、古いコミットの
@@ -220,7 +240,7 @@ def merge(args: argparse.Namespace) -> int:
             raise proc.Fail(f"本文のファイルがない: {args.body_file}", proc.USAGE)
         body = body_file.read_text(encoding="utf-8").strip()
     found = problems(args.kind, subject, body, result)
-    if not ci_green(pr):
+    if github.verdict(pr["checks"]) is not True:
         found.append("CIが緑ではない（hmwr ci wait で確定を待つ）")
     if found:
         raise proc.Fail(
@@ -234,8 +254,19 @@ def merge(args: argparse.Namespace) -> int:
         fh.flush()
         # 検査した先端と違うものが入らないよう、先端のコミットを固定して渡す
         argv = [
-            "gh", "pr", "merge", str(args.number), "--squash", "--delete-branch",
-            "--match-head-commit", pr["headRefOid"],
-            "--subject", subject, "--body-file", fh.name,
+            "gh", "api", "-X", "PUT", github.endpoint(f"pulls/{args.number}/merge"),
+            "-f", "merge_method=squash", "-f", f"sha={pr['sha']}",
+            "-f", f"commit_title={subject}", "-F", f"commit_message=@{fh.name}", "-q", ".sha",
         ]  # fmt: skip
-        return proc.run(argv, dry_run=args.dry_run)
+        code = proc.run(argv, dry_run=args.dry_run)
+    if pr["branch"] and not args.dry_run:
+        _delete_branch(pr["branch"])
+    return code
+
+
+def _delete_branch(branch: str) -> None:
+    """GitHubのブランチを消す。マージは済んでいるので、消せなくても失敗にしない。"""
+    argv = ["gh", "api", "-X", "DELETE", github.endpoint(f"git/refs/heads/{branch}")]
+    code, _, err = proc.capture_code(argv)
+    if code != proc.OK and "Reference does not exist" not in err:
+        print(f"マージは済んだが、ブランチ {branch} を消せない: {err.strip()}")

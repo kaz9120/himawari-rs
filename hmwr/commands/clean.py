@@ -10,8 +10,9 @@ import argparse
 import shutil
 import time
 from pathlib import Path
+from urllib.parse import quote
 
-from .. import config, paths, proc
+from .. import config, github, paths, proc
 
 
 def add_parser(sub: argparse._SubParsersAction) -> None:
@@ -149,11 +150,11 @@ def _is_merged(branch: str) -> bool:
     """
     if proc.git("rev-parse", "--verify", f"refs/remotes/origin/{branch}") == "":
         return True
-    merged = proc.capture(
-        ["gh", "pr", "list", "--head", branch, "--state", "merged",
-         "--json", "number", "-q", ".[].number"]
-    ).strip()
-    return bool(merged)
+    try:
+        pulls = github.rows(f"pulls?state=closed&head={github.owner()}:{quote(branch)}")
+    except proc.Fail:
+        return False
+    return any(p["merged_at"] for p in pulls)
 
 
 def run(args: argparse.Namespace) -> int:

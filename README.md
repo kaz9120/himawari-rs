@@ -34,6 +34,9 @@ Rustで書くコンピュータ将棋エンジン。USIプロトコルに対応�
 | `himawari-<版>-linux-x64-sse42.zip` | Linux。AVX2を持たないCPU |
 | `himawari-<版>-macos-arm64.zip` | macOS（Apple Silicon） |
 
+最新の版に自分の環境のzipがなければ、そのzipが付いている中でいちばん新しい `v*` から取る。
+リリースの直後はビルド中で、まだ付いていないことがある。
+
 評価関数は `net-v*` タグのうち、番号のいちばん大きいものから `.hmwr` を取る。
 古い番号のネットはそのぶん弱い。net-v16以降のファイル名は `eval.hmwr` に
 固定してある。
@@ -176,7 +179,7 @@ Homebrewを先に入れておく。ここまでで、ビルド、計測、SPRT�
 | `hmwr build pgo` | `rustup component add llvm-tools` |
 
 学習には教師データも要る。現行の教師は公開データから同じものを作り直せないので、
-前の開発機から写す。手順は[docs/DATASETS.md](docs/DATASETS.md)にある。
+実験専用機から写す。手順は[docs/DATASETS.md](docs/DATASETS.md)にある。
 
 ### ビルド
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import time
 
-from .. import proc
+from .. import github, proc
 
 # 待ちきれずに戻る上限。CIが数十分で終わらないなら別の問題がある
 MAX_WAIT = 60 * 60
@@ -34,8 +34,12 @@ def wait(args: argparse.Namespace) -> int:
 
     waited = 0
     while waited < MAX_WAIT:
-        out = proc.capture(["gh", "pr", "checks", str(args.pr)])
-        state = _state(out)
+        try:
+            state = github.verdict(github.check_states(github.pull(args.pr)["head"]["sha"]))
+        except proc.Fail as e:
+            # 一時的な不通で待つのをやめない。理由は見えるようにする
+            print(e, flush=True)
+            state = None
         if state is not None:
             print(f"PR#{args.pr} CI {'pass' if state else 'fail'}")
             return proc.OK if state else proc.JUDGE
@@ -43,17 +47,3 @@ def wait(args: argparse.Namespace) -> int:
         waited += args.interval
 
     raise proc.Fail(f"PR#{args.pr} のCIが{MAX_WAIT}秒で確定しなかった")
-
-
-def _state(output: str) -> bool | None:
-    """出力から成否を読む。まだ動いているならNoneを返す。"""
-    rows = [line for line in output.splitlines() if line.strip()]
-    if not rows:
-        return None
-    if any("\tpending" in line or "\tin_progress" in line for line in rows):
-        return None
-    if any("\tfail" in line for line in rows):
-        return False
-    if all("\tpass" in line or "\tskipping" in line for line in rows):
-        return True
-    return None

@@ -23,14 +23,19 @@ description: SPRT（マージ判定の対局）の起動・監視・終了後の
 
 ## 1. 起動
 
+ブランチの先端をpushしてから、実験専用機に積む。
+
 ```
-hmwr sprt run <名前>                     # 既定条件
-hmwr sprt run <名前> --noninferiority    # 非劣性
-hmwr sprt run <名前> --tc 60+0.6         # 条件を変える
-hmwr sprt run <名前> --concurrency 2     # 並列度を下げる（多スレッドの対局）
+hmwr job submit sprt run <名前>                     # 既定条件
+hmwr job submit sprt run <名前> --noninferiority    # 非劣性
+hmwr job submit sprt run <名前> --tc 60+0.6         # 条件を変える
+hmwr job submit sprt run <名前> --concurrency 2     # 並列度を下げる（多スレッドの対局）
 ```
 
-**この1コマンドが3つを順に行う**。ペアのビルド、機能検証、
+依頼はIssueになり、判定が出るとIssueとPRへ結果がコメントされてIssueが閉じる。
+止めるときは `hmwr job stop <Issue番号>` を使う。専用機の中で直接走らせるときは `hmwr job submit` を外す。
+
+**`hmwr sprt run` は3つを順に行う**。ペアのビルド、機能検証、
 切り離しての起動である。順番を飛ばすには明示が要る形にしてある。
 
 1. base（origin/main）とcand（HEAD）を同条件でビルドする
@@ -51,8 +56,8 @@ hmwr sprt run <名前> --concurrency 2     # 並列度を下げる（多スレ�
   判定に至らなければ、いったん「見送り」として結果ファイルに書いて止まる。
   延ばすかどうかは「3. 終了後」の手順で決める
 - 条件を変えた理由はPRに書く
-- **局数の見積もりは要らない**。判定か上限まで走る。約490ペア/時なので、
-  上限は約20時間になる
+- **局数の見積もりは要らない**。判定か上限まで走る。実験専用機では
+  約260ペア/時なので、上限は約38時間になる
 - CLIが持たない条件は、下位のツールを直接叩いて済ませない。`hmwr` へフラグを
   足すか、`micro` のIssueを切る。直接の実行はhookが止める
 
@@ -60,6 +65,10 @@ hmwr sprt run <名前> --concurrency 2     # 並列度を下げる（多スレ�
 
 **完了したかは `.result` の有無で判定する**。プロセスの生死やセッションの
 継続に依存しない。
+
+実験専用機に積んだときは、Issueが閉じたことで判定する。途中経過は走らせ始めたときのコメントが30分ごとに
+書き直される。`https://himawari.y-kaz.com` でも見られる（オーナーだけが開ける）。
+次のコマンドは対局を走らせた機械の中で使う。
 
 ```
 hmwr sprt show <名前>               # 今の値を1回表示
@@ -94,7 +103,9 @@ hmwr sprt show <名前>
 
 - H1採択なら、featコミットの件名にEloを入れ、`SPRT:` トレーラを付ける。
   結果の表をPR本文へ貼り、マージする
-- H0採択なら、結果の表をPR本文へ貼り、`gh pr close --delete-branch` で閉じてブランチも消す。
+- H0採択なら、結果の表をPR本文へ貼り、PRを閉じてブランチも消す。
+  コマンドは `gh api -X PATCH repos/kaz9120/himawari-rs/pulls/<番号> -f state=closed` と
+  `git push origin --delete <ブランチ>` である。
   閉じたPRが試した記録になり、コードはPRの差分から引ける。コードはmainに入れない。
   見送りで閉じるときも同じである
 - **判定が出た日に、PRの状態を決める**。閉じ忘れたドラフトが残った例がある
@@ -143,8 +154,8 @@ hmwr pr merge <PR番号> --kind strength --sprt <名前>
 
 squashで入る本文を組み立てて、3つを確かめる。`.result` がH1であること、
 本文の最後の段落に結果と一致する `SPRT:` トレーラがあること、入れ子の
-半角括弧がないことである。通ったら `gh pr merge --squash --delete-branch` を
-呼ぶ。複数コミットの
+半角括弧がないことである。通ったらsquashでマージし、
+GitHubのブランチを消す。複数コミットの
 squashでは、トレーラは最後のコミットに置く。前のコミットに置くと最後の段落に
 来ない。
 

@@ -10,9 +10,9 @@
 局面の台帳（`data/ledger/`）も残っていない。付け直しは速くても約2,600局面/秒なので、
 20億局面に約9日かかる。
 
-## 開発機にだけあるもの（2026-12-07）
+## リポジトリにもReleasesにもないもの（2026-12-30）
 
-リポジトリにもReleasesにもない。開発機を替えるときに写す。
+実験専用機と前の開発機（M4 Pro）の、同じパスに1つずつある。照合用のハッシュは `docs/data.sha256` が持つ。
 
 | ファイル | 中身 | 容量 |
 |---|---|---|
@@ -32,12 +32,12 @@
 評価関数と定跡はReleasesに、開始局面集は `openings/` と `scripts/setup.sh` にある。
 `data/raw/floodgate_archive/` は `hmwr data floodgate` が取得し直す。
 
-### 別の開発機へ写す
+### 別の機械へ写す
 
-新しい開発機で `scripts/setup.sh` を済ませ、SSHで入れるようにしておく
+新しい機械で `scripts/setup.sh` を済ませ、SSHで入れるようにしておく
 （macOSは「システム設定 > 一般 > 共有 > リモートログイン」）。
 
-1. 前の開発機のリポジトリのルートで送る。学習しないなら `data/train` を省ける
+1. 写す元のリポジトリのルートで送る。学習しないなら `data/train` を省ける
 
    ```sh
    rsync -aP --relative \
@@ -45,16 +45,16 @@
      data/nets/pool1_2ep_minatt256c.hmwr data/nets/pool1_2ep_minatt256c.hmwr.best \
      data/profile/perm_pool1_2ep_minatt256c.txt \
      training/checkpoints/pool1_2ep_minatt256c training/runs \
-     <新しい開発機>:<リポジトリのパス>/
+     <新しい機械>:<リポジトリのパス>/
    ```
 
-2. 新しい開発機のリポジトリのルートで照合する
+2. 新しい機械のリポジトリのルートで照合する
 
    ```sh
    shasum -a 256 -c docs/data.sha256
    ```
 
-照合が全部通るまで、前の開発機の `data/` を消さない。
+照合が全部通るまで、写す元の `data/` を消さない。
 
 ## 利用中: nodchip/tanuki-.nnue-pytorch-2024-07-30.1
 

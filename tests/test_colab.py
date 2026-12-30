@@ -43,6 +43,7 @@ class FakeColab:
         self.alive: set[str] = set()
         self.calls: list[tuple[str, ...]] = []
         self.full = 0  # この回数だけ、空きがないと断る
+        self.refusal = "Backend returned HTTP 503 while allocating L4"
         self.bin = root.parent / "shims"
         self.bin.mkdir()
         for name, body in SHIMS.items():
@@ -59,7 +60,7 @@ class FakeColab:
             return 0, b"Current balance: 1.00 compute units\n", ""
         if op == "new" and self.full > 0:
             self.full -= 1
-            return 1, b"", "Backend returned HTTP 503 while allocating L4"
+            return 1, b"", self.refusal
         if op == "new":
             self.alive.add(args[2])
             return 0, b"", ""
@@ -222,10 +223,84 @@ def test_sha256_reads_only_the_limit(tmp_path):
     assert colab._sha256(f, 3) == hashlib.sha256(b"abc").hexdigest()
 
 
-def test_waits_for_a_free_gpu(fake, model, monkeypatch):
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "Backend returned HTTP 503 while allocating L4",
+        "Allocation refused (precondition failed). This can mean too many active sessions",
+    ],
+)
+def test_waits_for_a_free_gpu(fake, model, monkeypatch, refusal):
     put(paths.TRAIN / "s.psv", os.urandom(400))
     far = colab.remote(paths.TRAIN / "o.psv")
     fake_job(monkeypatch, f"sh -c 'cp {colab.remote(paths.TRAIN / 's.psv')} {far}; echo x > {far}.done'")
-    fake.full = 2
+    fake.full, fake.refusal = 2, refusal
     assert cmd.run(run_args("data", "relabel", "o", "--in", "s", "--model", model)) == proc.OK
     assert len([c for c in fake.calls if c[0] == "new"]) == 3
+
+
+def _relabel(fake, model, monkeypatch) -> int:
+    put(paths.TRAIN / "s.psv", os.urandom(400))
+    far = colab.remote(paths.TRAIN / "o.psv")
+    fake_job(monkeypatch, f"sh -c 'cp {colab.remote(paths.TRAIN / 's.psv')} {far}; echo x > {far}.done'")
+    return cmd.run(run_args("data", "relabel", "o", "--in", "s", "--model", model))
+
+
+def _break(fake, monkeypatch, reply):
+    """replyが値を返した呼び出しだけ、その値に差し替える。"""
+    monkeypatch.setattr(colab.time, "sleep", lambda s: None)
+    monkeypatch.setattr(colab.Vm, "cli", lambda self, *a, stdin=None: reply(a) or fake(self, *a, stdin=stdin))
+
+
+def test_waiting_survives_a_dropped_connection(fake, model, monkeypatch):
+    fake.full, drops = 1, iter([True])
+
+    def reply(a):
+        if a[0] == "new" and fake.full == 0 and next(drops, False):
+            return 1, b"", "Connection reset by peer"
+        return None
+
+    _break(fake, monkeypatch, reply)
+    assert _relabel(fake, model, monkeypatch) == proc.OK
+    assert not fake.alive
+
+
+def test_vm_rented_just_before_a_drop_is_used(fake, model, monkeypatch):
+    """借りられた直後に通信が切れても、2台目を借りず、終われば止める。"""
+    drops = iter([True, True])
+
+    def reply(a):
+        return (1, b"", "timeout") if a[0] == "sessions" and fake.alive and next(drops, False) else None
+
+    _break(fake, monkeypatch, reply)
+    assert _relabel(fake, model, monkeypatch) == proc.OK
+    assert len([c for c in fake.calls if c[0] == "new"]) == 1
+    assert not fake.alive
+
+
+def test_gives_up_on_other_refusals_and_leaves_no_vm(fake, model, monkeypatch):
+    """借りたのに失敗と返り続けても、VMを残さない。"""
+    tried = []
+
+    def reply(a):
+        if a[0] == "new":
+            tried.append(a)
+            if len(tried) == cmd.REFUSALS:
+                fake.alive.add(a[2])
+            return 1, b"", "invalid accelerator"
+        return None
+
+    _break(fake, monkeypatch, reply)
+    with pytest.raises(proc.Fail, match="invalid accelerator"):
+        _relabel(fake, model, monkeypatch)
+    assert len(tried) == cmd.REFUSALS
+    assert not fake.alive
+
+
+def test_stop_retries_until_confirmed(fake, monkeypatch):
+    vm = colab.Vm("t")
+    vm.create("cpu")
+    drops = iter([True, True])
+    _break(fake, monkeypatch, lambda a: (1, b"", "timeout") if a[0] in ("stop", "sessions") and next(drops, False) else None)
+    vm.stop()
+    assert not fake.alive

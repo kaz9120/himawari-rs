@@ -14,18 +14,21 @@ from . import (
     data,
     diag,
     doc,
+    job,
     kifu,
     match,
     measure,
     net,
+    nps,
     pr,
     report,
+    serve,
     sprt,
     spsa,
     status,
 )
 
-MODULES = (status, build, match, sprt, spsa, measure, net, data, colab, book, kifu, analyze, diag, ci, pr, doc, report, clean)
+MODULES = (status, build, match, sprt, spsa, job, serve, measure, nps, net, data, colab, book, kifu, analyze, diag, ci, pr, doc, report, clean)
 
 __all__ = [
     "MODULES",
@@ -38,12 +41,15 @@ __all__ = [
     "data",
     "diag",
     "doc",
+    "job",
     "kifu",
     "match",
     "measure",
     "net",
+    "nps",
     "pr",
     "report",
+    "serve",
     "sprt",
     "spsa",
     "status",

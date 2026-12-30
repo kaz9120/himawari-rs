@@ -74,6 +74,43 @@ hmwr match show <名前>                途中経過・結果（sprt show と同
 `--stop pairs:500` の実行を `pairs:1000` で続きから積める。記録のない
 古い棋譜を続けるときは、ログの起動行で条件を確かめてから `--adopt` を付ける。
 
+### 実験専用機に走らせる
+
+```
+hmwr job submit sprt run <名前> --noninferiority   いまのブランチの先端で積む
+hmwr job list                         実行中と待ち
+hmwr job stop <Issue番号>             止める。待ちなら取り消す
+```
+
+クラウドのセッションのように、手元で対局できない場所から使う。積めるのは `sprt run`・`sprt net`・
+`sprt extend`・`match run`・`spsa run`・`book mine`・`nps run`・`colab run` である。先端をpushしてから積む。
+`sprt run` と `nps run` の比較元は積んだ時点のmainに固定される。
+
+`colab run` は別の列に並び、対局と同時に走る。専用機が教師データを送り、Colabの学習を見守る。
+データ、ネット、チェックポイントは専用機の `data/` と `training/checkpoints/` のものを使い、成果物もそこへ入る。
+Issueを閉じるとColabのVMも止まり、引き取っていない成果物は消える。
+
+```
+hmwr job submit colab run net train <名前> --data <名前>
+```
+
+依頼はIssueになり、専用機が古い順に1件ずつ走らせる。途中経過は、走らせ始めたときのコメントを
+30分ごとに書き直して伝える。終わると、結果をIssueと、そのブランチの開いているPRへコメントして
+Issueを閉じる。`hmwr pr merge --sprt <名前>` は、手元に結果ファイルが無ければこのコメントを読む。
+
+ネットや定跡の種のようにリポジトリに無いファイルは送られない。専用機の `data/` に先に置く。
+
+専用機の側では `hmwr job install` で常駐を入れ、手でNPSを測る前に `hmwr job pause`、終わったら
+`hmwr job resume` を打つ。
+
+```
+hmwr serve                            実験の画面を http://127.0.0.1:8790 に出す
+hmwr serve --install                  常駐させる
+```
+
+画面は見るだけで、実行中・待ち・過去の対局・学習の記録が並ぶ。認証を持たないので、
+外へ出すときはCloudflare Accessを前に置く。
+
 ### 探索定数をSPSAで回す
 
 ```
@@ -118,6 +155,18 @@ hmwr bench board <名前> --runs 7 --log <名前>-board   盤面操作だけを�
 1回あたりのnsを出す。測るのは `hmwr build pair` が隣に置く
 `<バイナリ>.boardbench` である。返り値の検査値が2本で食い違うと終了コード1になる。
 評価関数の推論が混ざらないので、利きの表の維持費のような小さな差を先に見られる。
+
+### 専用機でNPSを比べる
+
+```
+hmwr job submit nps run <名前>                   mainといまのブランチの先端を比べる
+hmwr job submit nps run <名前> --nodes 5000000   探索が変わる変更は、ノード数で打ち切る
+```
+
+ペアを作り、順番を入れ替えながら10周測り、周ごとの比の中央値を返す。対局の列に並ぶので、
+ほかのジョブとは重ならない。列の外の仕事（手で始めたビルド、floodgateの対局、教師データの送信）が
+0.5コアを超えて動いた周は捨てて測り直す。捨てた周が30回に達すると失敗で終わる。
+既定の深さで結果に「探索が変わっている」と出たら、`--nodes` を付けて積み直す。
 
 ### スレッド数を決める
 
@@ -293,6 +342,9 @@ Colabには自分で作ったVMを保存する機能がない。環境は `scrip
 `scripts/colab/requirements.txt` が毎回同じ手順で作る。ライブラリの版を変えるときは
 `requirements.in` を直し、`requirements.txt` を作り直す。
 
+同時に借りられるVMは1台である（2026-12-30の実測）。先のVMが動いている間、GPUに空きがない間、
+通信が切れている間は、`--wait-gpu` の分だけ待つ。
+
 途中経過は30分ごとに手元へ引き取る。VMが消えたら借り直し、続きから走る。
 手元の実行が止まったときは、同じコマンドをもう一度流すとVMのジョブにつなぎ直す。
 
@@ -328,7 +380,8 @@ hmwr pr merge <PR番号> --kind strength --sprt <名前>
 `pr merge` はsquashで入る件名と本文を組み立て、入れ子の半角括弧を検査する。
 strengthでは `data/sprt/<名前>.result` がH1であることと、本文の最後の段落に
 結果と一致する `SPRT:` トレーラがあることも確かめる。CIが緑でなければ止める。
-通ったら `gh pr merge --squash --delete-branch` を呼ぶ。`--dry-run` は検査だけ行う。
+通ったらsquashでマージし、GitHubのブランチを消す。手元のブランチは残る。`--dry-run` は検査だけ行う。
+`hmwr` はPRをREST APIで操作する。クラウドのセッションでは `gh pr` が403になるので使わない。
 
 本文にテンプレートの見出しが揃っていなければ、PRは作られない。本文のファイルは
 スクラッチパッドに置く。リポジトリの中に置くとコミットへ紛れる。

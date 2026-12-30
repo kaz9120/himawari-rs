@@ -88,12 +88,22 @@ def physical_cores() -> int:
     """物理コア数。ハイパースレッドの論理プロセッサは数えない。"""
     system = platform.system()
     if system == "Darwin":
-        # Apple Siliconは高性能コアだけを数える。効率コアは大きく遅く、
-        # 混ぜると同じ持ち時間でも到達深さがばらつく
-        for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
-            out = proc.capture(["sysctl", "-n", key]).strip()
-            if out.isdigit():
-                return int(out)
+        # Apple Siliconは高効率コアを数えない。大きく遅く、混ぜると同じ
+        # 持ち時間でも到達深さがばらつく。コアの段の数は機種で違い、M6には
+        # 高性能コアの上にスーパーコアの段がある
+        values = dict(
+            line.split(": ", 1)
+            for line in proc.capture(["sysctl", "hw"]).splitlines()
+            if ": " in line
+        )
+        fast = [
+            int(values.get(f"hw.perflevel{level}.physicalcpu", "0"))
+            for level in range(int(values.get("hw.nperflevels", "0")))
+            if values.get(f"hw.perflevel{level}.name") != "Efficiency"
+        ]
+        total = sum(fast) or int(values.get("hw.physicalcpu", "0"))
+        if total:
+            return total
     elif system == "Linux":
         out = proc.capture(["lscpu", "-p=Core,Socket"]).strip()
         rows = {line for line in out.splitlines() if line and not line.startswith("#")}
