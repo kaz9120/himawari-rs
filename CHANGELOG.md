@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.8](https://github.com/kaz9120/himawari-rs/compare/v0.62.7...v0.62.8) (2026-12-30)
+
+
+### その他の変更
+
+* NPSの比較を待ち行列に積めるようにする ([#1113](https://github.com/kaz9120/himawari-rs/issues/1113)) ([a863d7a](https://github.com/kaz9120/himawari-rs/commit/a863d7ad3d6d44c0d60f7899ff582e8454e7130d))
+
 ## [0.62.7](https://github.com/kaz9120/himawari-rs/compare/v0.62.6...v0.62.7) (2026-12-30)
 
 
