@@ -4,6 +4,9 @@
 届くGitHubを間に置く。状態はIssueのラベル（`queued`・`running`・`done`・
 `failed`）が持ち、止めるときはIssueを閉じる。
 
+列は2つある。対局の列は専用機のCPUで1件ずつ走らせる。学習の列（`colab run`）は
+ColabのVMで走り、専用機は送信と監視だけを受け持つので、対局と並べて走らせる。
+
 専用機には開発の作業を置かない。前の待ち行列（#1038で撤去）は、対話の
 セッションと同じ機械を取り合い、調停の手間が利点を上回った。
 
@@ -27,14 +30,19 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-from .. import config, github, heartbeat, launchd, paths, proc, sprt_log
+from .. import colab, config, github, heartbeat, launchd, paths, proc, sprt_log
+from . import colab as colab_command
 
 EXPERIMENT, QUEUED, RUNNING, DONE, FAILED = "experiment", "queued", "running", "done", "failed"
 SCHEMA = 1
 # 積めるコマンド。どれも途中で落ちても、同じコマンドで続きから走る
-ALLOWED = {("sprt", "run"), ("sprt", "net"), ("sprt", "extend"), ("match", "run"), ("spsa", "run"), ("book", "mine")}
+ALLOWED = {
+    ("sprt", "run"), ("sprt", "net"), ("sprt", "extend"), ("match", "run"), ("spsa", "run"), ("book", "mine"),
+    ("colab", "run"),
+}  # fmt: skip
 # 起動の仕方を変えるフラグ。専用機の側が決めるので、積むときに書かせない
 RESERVED = {"--foreground", "--worker", "--dry-run"}
+MATCH, COLAB = "match", "colab"  # 列の名前
 BLOCK_RE = re.compile(r"```json\n(.*?)\n```", re.S)
 RESULT_RE = re.compile(r"```result\n(.*?)\n```", re.S)
 
@@ -73,6 +81,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         description="launchdが呼ぶ入口。走りかけのジョブがあれば続きから、無ければ待ちの先頭を取り、"
         "終わるまで戻らない。別の長いコマンドが走っている間と、一時停止中は何もしない。",
     )
+    t.add_argument("--lane", choices=(MATCH, COLAB), default=MATCH, help="対局の列か、Colabの学習の列か（既定 match）")
     t.set_defaults(func=tick)
 
     t = ss.add_parser("pause", help="専用機で、次のジョブを始めさせない（計測や放流の前に使う）")
@@ -103,12 +112,16 @@ def check(argv: list[str]) -> argparse.Namespace:
     # argparseは前方一致の省略形も受ける。--for は --foreground になる
     for arg in argv:
         flag = arg.split("=", 1)[0]
-        if len(flag) > 2 and any(r.startswith(flag) for r in RESERVED):
+        # --keep はVMを残し、誰も見ていない間もCUが減り続ける
+        reserved = RESERVED | {"--keep"} if argv[0] == COLAB else RESERVED
+        if len(flag) > 2 and any(r.startswith(flag) for r in reserved):
             raise proc.Fail(f"専用機の側が決めるので付けられない: {arg}", proc.USAGE)
     try:
         args = cli.build_parser().parse_args(argv)
     except SystemExit as e:
         raise proc.Fail(f"コマンドを解釈できない: {' '.join(argv)}", proc.USAGE) from e
+    if argv[0] == COLAB:
+        args.name = colab_command.plan(args.inner).name
     paths.check_name(args.name)
     if argv[:2] == ["sprt", "extend"] and not args.max_pairs:
         # 途中で落ちたあとに、どこまで延ばすつもりだったかを棋譜からは決められない
@@ -154,9 +167,17 @@ def _comment(number: int, body: str) -> int:
 
 def _public(text: str) -> str:
     """公開の場へ出す文から、手元の置き場を外す。"""
-    for root in (jobs_dir(), paths.REPO):
+    for root in (jobs_dir(MATCH), jobs_dir(COLAB), paths.REPO):
         text = text.replace(f"{root}/", "")
     return text.replace(str(Path.home()), "~")
+
+
+def lane_of(issue: dict) -> str:
+    """このIssueを走らせる列。読めない依頼は対局の列が受けて、失敗として閉じる。"""
+    with contextlib.suppress(proc.Fail):
+        if parse(issue)["argv"][:1] == [COLAB]:
+            return COLAB
+    return MATCH
 
 
 def parse(issue: dict) -> dict:
@@ -256,9 +277,12 @@ def result_of(name: str) -> dict[str, str] | None:
 # --- 走らせる ----------------------------------------------------------
 
 
-def jobs_dir() -> Path:
-    """ジョブを走らせる作業ツリー。常駐のコードと分け、ジョブごとのコミットへ切り替える。"""
-    return paths.REPO.parent / f"{paths.REPO.name}-jobs"
+def jobs_dir(lane: str) -> Path:
+    """ジョブを走らせる作業ツリー。常駐のコードと分け、ジョブごとのコミットへ切り替える。
+
+    2つの列は同時に別のコミットを走らせるので、列ごとに1つ持つ。
+    """
+    return paths.REPO.parent / (f"{paths.REPO.name}-jobs" + ("-colab" if lane == COLAB else ""))
 
 
 def _pause_file() -> Path:
@@ -272,7 +296,8 @@ def _say(text: str) -> None:
 def tick(args: argparse.Namespace) -> int:
     if _pause_file().exists():
         return proc.OK
-    lock = paths.WORK / "data" / "job.lock"
+    lane = args.lane
+    lock = paths.WORK / "data" / ("job.lock" if lane == MATCH else f"job-{lane}.lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "w") as fh:
         try:
@@ -280,7 +305,7 @@ def tick(args: argparse.Namespace) -> int:
         except OSError:
             # 前の回の子がまだ走っている。子もロックを持つので、親だけが消えても重ならない
             return proc.OK
-        issue = _next()
+        issue = _next(lane)
         if issue is None:
             return proc.OK
         resumed = RUNNING in _labels(issue)
@@ -290,7 +315,7 @@ def tick(args: argparse.Namespace) -> int:
         # 再起動の後は、古い状態ファイルのpidを別のプロセスが使うことがある。更新の途絶も見る
         # Colabの学習は監視だけが手元で動くので、対局と重なってよい
         busy = [b for b in heartbeat.read_all() if b.get("alive") and not b.get("stale") and b["kind"] != "colab"]
-        if busy:
+        if busy and lane == MATCH:
             _say(f"{busy[0]['kind']}:{busy[0]['name']} が走っているので待つ")
             return proc.OK
         if _update():
@@ -303,7 +328,7 @@ def _labels(issue: dict) -> set[str]:
     return {x["name"] for x in issue["labels"]}
 
 
-def _next() -> dict | None:
+def _next(lane: str) -> dict | None:
     """走りかけを先に、無ければ待ちの先頭を返す。
 
     一覧は反映が遅れ、終わったばかりのIssueが running のまま並ぶことがある。
@@ -311,6 +336,8 @@ def _next() -> dict | None:
     """
     for state in (RUNNING, QUEUED):
         for listed in issues(state):
+            if lane_of(listed) != lane:
+                continue
             issue = github.rows(f"issues/{listed['number']}", ".")[0]
             if issue["state"] == "open" and state in _labels(issue) and _ours(issue):
                 return issue
@@ -323,8 +350,9 @@ def _run(issue: dict, *, resumed: bool, lock_fd: int) -> int:
     try:
         job = parse(issue)
         parsed = check(job["argv"])
-        _checkout(job["sha"])
-        if job["argv"][:2] != ["sprt", "run"]:
+        lane = lane_of(issue)
+        _checkout(job["sha"], lane)
+        if job["argv"][:2] != ["sprt", "run"] and lane == MATCH:
             # ペアを作らないコマンドは target/ のバイナリで指す。前のジョブのものを使わせない
             _build()
     except (proc.Fail, paths.BadName) as e:
@@ -342,7 +370,7 @@ def _run(issue: dict, *, resumed: bool, lock_fd: int) -> int:
     argv = _command(job["argv"], parsed, resumed=resumed)
     with open(log, "ab") as out:
         child = subprocess.Popen(
-            argv, cwd=str(jobs_dir()), stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+            argv, cwd=str(jobs_dir(lane)), stdin=subprocess.DEVNULL, stdout=out, stderr=out,
             start_new_session=True, pass_fds=(lock_fd,),
         )  # fmt: skip
     # launchdに止められたら子も止める。Issueは running のまま残り、次の回が続きから走らせる
@@ -351,12 +379,24 @@ def _run(issue: dict, *, resumed: bool, lock_fd: int) -> int:
         closed = _watch(child, number, note, job["argv"][0], parsed.name)
     finally:
         _terminate(child)
+    # 監視を途中で止めると、VMは動いたまま残る。残すとCUが減り続ける
+    stray = _release(parsed.name) if lane == COLAB and (closed or child.returncode < 0) else ""
     if closed:
         _label(number)
-        _comment(number, "Issueが閉じられたので止めた。")
+        _comment(number, "Issueが閉じられたので止めた。" + stray)
         _say(f"#{number} 止めた")
         return proc.OK
     return _finish(number, job, parsed.name, child.returncode, log)
+
+
+def _release(name: str) -> str:
+    """ColabのVMを止める。止められなければ、Issueへ書く注意を返す。"""
+    try:
+        colab.Vm(name).stop()
+    except proc.Fail as e:
+        _say(str(e))
+        return f"\n\n**ColabのVMが残っているおそれがある。** 専用機で `hmwr colab down {name}` を流す。"
+    return "ColabのVMも止めた。"
 
 
 def _interrupt(signum, frame) -> None:
@@ -386,18 +426,18 @@ def _update() -> bool:
 
 def _build() -> None:
     argv, env = ["cargo", "build", "--release", "--quiet"], {"RUSTFLAGS": config.rustflags()}
-    code, _, err = proc.capture_code(argv, cwd=jobs_dir(), env=env)
+    code, _, err = proc.capture_code(argv, cwd=jobs_dir(MATCH), env=env)
     if code != proc.OK:
         raise proc.Fail("ビルドに失敗した\n" + "\n".join(err.splitlines()[-LOG_TAIL:]))
 
 
-def _checkout(sha: str) -> None:
+def _checkout(sha: str, lane: str) -> None:
     """ジョブの作業ツリーを、オーナーのブランチにあるコミットへ揃える。"""
     # GitHubはフォークのPRのコミットもSHAで渡す。ブランチから辿れるものに限る
     if not proc.git("branch", "--remotes", "--contains", sha):
         raise proc.Fail(f"originのブランチに無いコミット: {sha}")
     # 前のジョブが途中で止まると、比較元の crates/ が残っている
-    argv = ["git", "-C", str(jobs_dir()), "checkout", "--quiet", "--force", "--detach", sha]
+    argv = ["git", "-C", str(jobs_dir(lane)), "checkout", "--quiet", "--force", "--detach", sha]
     code, _, err = proc.capture_code(argv)
     if code != proc.OK:
         raise proc.Fail(f"コミットへ切り替えられない: {err.strip()}")
@@ -405,10 +445,13 @@ def _checkout(sha: str) -> None:
 
 def _command(argv: list[str], parsed: argparse.Namespace, *, resumed: bool) -> list[str]:
     mode = "--foreground"
+    if argv[0] == COLAB:
+        # 後ろに付けると、VMで走らせるコマンドのフラグになる
+        return [sys.executable, str(jobs_dir(COLAB) / "bin" / "hmwr"), *argv[:2], mode, *argv[2:]]
     if resumed and argv[:2] == ["sprt", "extend"] and not (paths.SPRT / f"{parsed.name}.result").is_file():
         # 見送りの結果は退避済みで、もう一度延ばすと「結果がない」で止まる。対局だけを続ける
         mode = "--worker"
-    return [sys.executable, str(jobs_dir() / "bin" / "hmwr"), *argv, mode]
+    return [sys.executable, str(jobs_dir(MATCH) / "bin" / "hmwr"), *argv, mode]
 
 
 def _watch(child: subprocess.Popen, number: int, note: int, area: str, name: str) -> bool:
@@ -438,6 +481,8 @@ def progress(area: str, name: str) -> str:
     if b is None:
         return ""
     p, d = b["progress"], b["detail"]
+    if area == COLAB:
+        return _public(f"実行中（{b['updated']}）: {d.get('stage', '')}\n\n```\n{d.get('last', '')}\n```")
     text = f"実行中（{b['updated']}）: {p['done']:,}{p['unit']}"
     if "elo" in d:
         text += f"、Elo {d['elo']:+.1f} [{d['ci_low']:+.1f}, {d['ci_high']:+.1f}]、LLR {d['llr']:+.2f}"
@@ -459,17 +504,27 @@ def _finish(number: int, job: dict, name: str, code: int, log: Path) -> int:
     """結果をIssueとPRへ書き、Issueを閉じる。"""
     area = job["argv"][0]
     result = (paths.SPSA if area == "spsa" else paths.SPRT) / f"{name}.result"
-    if area != "book" and result.is_file():
+    if area not in ("book", COLAB) and result.is_file():
         state, body = DONE, f"`{name}` が終わった。\n\n```result\n{result.read_text(encoding='utf-8').strip()}\n```"
     elif area == "book" and code == proc.OK:
         state, body = DONE, f"`{name}` が終わった。"
+    elif area == COLAB and code == proc.OK:
+        state, body = DONE, f"`{name}` が終わった。成果物は専用機にある。\n\n```\n{_tail(log)}\n```"
     else:
-        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_TAIL:]
         why = "判定の前に止まった" if code == proc.JUDGE else "失敗した"
         state = FAILED
-        body = f"`{name}` は{why}（終了コード {code}）。\n\n```\n" + "\n".join(lines) + "\n```"
+        body = f"`{name}` は{why}（終了コード {code}）。\n\n```\n{_tail(log)}\n```"
+        ran = paths.log("colab-job", name)
+        if area == COLAB and "VMのジョブが失敗した" in body and ran.is_file():
+            body += f"\n\nVMのログ:\n\n```\n{_tail(ran)}\n```"
     _close(number, job["pr"], state, body)
     return proc.OK if state == DONE else proc.RUNTIME
+
+
+def _tail(log: Path) -> str:
+    # 進み具合は \r で上書きされる。CUの残高の行は公開しない
+    lines = log.read_text(encoding="utf-8", errors="replace").replace("\r", "\n").splitlines()
+    return "\n".join([x for x in lines if x.strip() and "compute units" not in x][-LOG_TAIL:])
 
 
 def _close(number: int, pull: int | None, state: str, body: str) -> None:
@@ -499,9 +554,9 @@ def resume(args: argparse.Namespace) -> int:
     return proc.OK
 
 
-def plist() -> dict:
+def plist(lane: str) -> dict:
     return launchd.plist(
-        AGENT, ["job", "tick"],
+        AGENT if lane == MATCH else f"{AGENT}-{lane}", ["job", "tick", "--lane", lane],
         StartInterval=INTERVAL,
         # 対局の持ち時間を乱さないよう、バックグラウンドの絞りを受けない種別にする
         ProcessType="Standard",
@@ -521,29 +576,35 @@ def _link(source: Path, link: Path, *, dry_run: bool) -> None:
     link.symlink_to(source)
 
 
-def _prepare(*, dry_run: bool) -> None:
+def _prepare(lane: str, *, dry_run: bool) -> None:
     """ジョブ用の作業ツリーを用意する。何度呼んでも、足りないものだけを足す。"""
-    dry = dry_run
-    if not jobs_dir().is_dir():
-        proc.run(["git", "worktree", "add", "--detach", str(jobs_dir()), "HEAD"], dry_run=dry)
-    # gitignoreにあって作業ツリーには無いもの。棋譜と結果は常駐の側と共有する
-    if not dry:
-        (paths.REPO / "data").mkdir(exist_ok=True)
-    _link(paths.REPO / "data", jobs_dir() / "data", dry_run=dry)
+    dry, tree = dry_run, jobs_dir(lane)
+    if not tree.is_dir():
+        proc.run(["git", "worktree", "add", "--detach", str(tree), "HEAD"], dry_run=dry)
+    # gitignoreにあって作業ツリーには無いもの。棋譜と結果、学習の記録は常駐の側と共有する
+    shared = [Path("data")]
+    if lane == COLAB:
+        shared += [Path("training/checkpoints"), Path("training/runs")]
+    for rel in shared:
+        if not dry:
+            (paths.REPO / rel).mkdir(parents=True, exist_ok=True)
+        _link(paths.REPO / rel, tree / rel, dry_run=dry)
     for source in sorted((paths.REPO / "openings").glob("*.txt")):
         if not proc.succeeds(["git", "ls-files", "--error-unmatch", str(source)]):
-            _link(source, jobs_dir() / "openings" / source.name, dry_run=dry)
+            _link(source, tree / "openings" / source.name, dry_run=dry)
 
 
 def install(args: argparse.Namespace) -> int:
     dry = args.dry_run
     if not dry and proc.git("branch", "--show-current") != "main":
         raise proc.Fail("mainをチェックアウトしたクローンで実行する")
-    _prepare(dry_run=dry)
-    launchd.install(plist(), dry_run=dry)
+    for lane in (MATCH, COLAB):
+        _prepare(lane, dry_run=dry)
+        launchd.install(plist(lane), dry_run=dry)
     return proc.OK
 
 
 def uninstall(args: argparse.Namespace) -> int:
-    launchd.uninstall(AGENT, dry_run=args.dry_run)
+    for lane in (MATCH, COLAB):
+        launchd.uninstall(plist(lane)["Label"], dry_run=args.dry_run)
     return proc.OK

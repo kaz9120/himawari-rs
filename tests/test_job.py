@@ -44,9 +44,9 @@ def api(monkeypatch):
 @pytest.fixture
 def machine(monkeypatch, tmp_path):
     """専用機のgitとビルドを外し、子はその場のPythonにする。"""
-    monkeypatch.setattr(job, "jobs_dir", lambda: tmp_path)
+    monkeypatch.setattr(job, "jobs_dir", lambda lane: tmp_path)
     monkeypatch.setattr(job, "_update", lambda: False)
-    monkeypatch.setattr(job, "_checkout", lambda sha: None)
+    monkeypatch.setattr(job, "_checkout", lambda sha, lane: None)
     monkeypatch.setattr(job, "_build", lambda: None)
     monkeypatch.setattr(job, "WATCH", 0.05)
     handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
@@ -65,6 +65,9 @@ def machine(monkeypatch, tmp_path):
         ["sprt", "run", "x", "--for"],  # argparseが受ける省略形
         ["sprt", "run", "x", "--no-such-flag"],
         ["sprt", "extend", "x"],  # 上限の無い延長
+        ["colab", "down", "x"],
+        ["colab", "run", "--keep", "net", "train", "x", "--data", "d"],  # VMが残る
+        ["colab", "run", "sprt", "run", "x"],
     ],
 )
 def test_commands_that_cannot_be_queued(argv):
@@ -199,7 +202,7 @@ def test_a_job_that_just_finished_is_not_taken_again(api):
     _, answers = api
     answers["issues?"] = [_issue(["sprt", "run", "x"], label="running")]
     answers["issues/7"] = [_issue(["sprt", "run", "x"], label="done", state="closed")]
-    assert job._next() is None
+    assert job._next("match") is None
 
 
 def test_tick_waits_for_a_manual_run(api, monkeypatch, capsys):
@@ -238,3 +241,52 @@ def test_the_result_can_be_read_back_from_the_issue(api):
     ]
     assert job.result_of("x")["elo"] == "+5.8"
     assert job.result_of("y") is None
+
+
+# --- Colabの学習の列 ---------------------------------------------------
+
+TRAIN = ["colab", "run", "--gpu", "L4", "net", "train", "t1", "--data", "d"]
+
+
+def test_each_lane_takes_only_its_own_jobs(api):
+    _, answers = api
+    match, train = _issue(["sprt", "run", "x"]), _issue(TRAIN, number=8)
+    answers["issues?"] = [train, match]
+    answers["issues/7"], answers["issues/8"] = [match], [train]
+    assert job._next("match")["number"] == 7
+    assert job._next("colab")["number"] == 8
+
+
+def test_training_runs_beside_a_match(api, monkeypatch):
+    _, answers = api
+    answers["issues?"] = answers["issues/7"] = [_issue(TRAIN)]
+    monkeypatch.setattr(job, "_update", lambda: False)
+    monkeypatch.setattr(job, "_run", lambda *a, **kw: 42)
+    heartbeat.Heartbeat("match", "manual")
+    assert cli.main(["job", "tick", "--lane", "colab"]) == 42
+
+
+def test_the_mode_goes_before_the_command_for_the_vm():
+    parsed = job.check(TRAIN)
+    assert parsed.name == "t1"
+    argv = job._command(TRAIN, parsed, resumed=False)
+    assert argv[2:6] == ["colab", "run", "--foreground", "--gpu"]
+
+
+def test_a_finished_training_does_not_show_the_balance(api, machine):
+    calls, _ = api
+    machine("print('Current balance: 12.3 compute units / Usage rate: 2/hr'); print('valid 0.1')")
+    assert job._run(_issue(TRAIN), resumed=False, lock_fd=0) == proc.OK
+    text = "".join(str(p) for _, _, p in calls)
+    assert "valid 0.1" in text and "12.3" not in text
+    assert calls[-1][2] == {"state": "closed", "labels": ["experiment", "done"]}
+
+
+def test_closing_a_training_releases_the_vm(api, machine, monkeypatch):
+    calls, answers = api
+    released = []
+    monkeypatch.setattr(job.colab.Vm, "stop", lambda self: released.append(self.session))
+    answers["issues/7"] = [_issue(TRAIN, state="closed")]
+    machine("import time; time.sleep(60)")
+    assert job._run(_issue(TRAIN), resumed=False, lock_fd=0) == proc.OK
+    assert released == ["hmwr-t1"]
