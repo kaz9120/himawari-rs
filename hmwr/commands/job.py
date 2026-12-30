@@ -32,14 +32,18 @@ from urllib.parse import quote
 
 from .. import colab, config, github, heartbeat, launchd, paths, proc, sprt_log
 from . import colab as colab_command
+from . import nps
 
 EXPERIMENT, QUEUED, RUNNING, DONE, FAILED = "experiment", "queued", "running", "done", "failed"
 SCHEMA = 1
-# 積めるコマンド。どれも途中で落ちても、同じコマンドで続きから走る
+# 積めるコマンド。どれも途中で落ちても、同じコマンドで続きから走る。
+# nps run だけは数分で終わるので、初めから測り直す
 ALLOWED = {
     ("sprt", "run"), ("sprt", "net"), ("sprt", "extend"), ("match", "run"), ("spsa", "run"), ("book", "mine"),
-    ("colab", "run"),
+    ("nps", "run"), ("colab", "run"),
 }  # fmt: skip
+# 比較元とのペアを自分で作るコマンド
+PAIRED = {("sprt", "run"), ("nps", "run")}
 # 起動の仕方を変えるフラグ。専用機の側が決めるので、積むときに書かせない
 RESERVED = {"--foreground", "--worker", "--dry-run"}
 MATCH, COLAB = "match", "colab"  # 列の名前
@@ -62,7 +66,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         "submit",
         help="hmwrのコマンドを待ち行列に積む",
         description="いまのブランチの先端のコミットで、専用機に走らせるコマンドを積む。"
-        "先端はpush済みであること。sprt run の比較元は、積んだ時点のmainに固定する。"
+        "先端はpush済みであること。sprt run と nps run の比較元は、積んだ時点のmainに固定する。"
         "例: hmwr job submit sprt run check-ext --noninferiority",
     )
     t.add_argument("command", nargs=argparse.REMAINDER, metavar="コマンド", help="hmwr を除いたコマンド")
@@ -213,7 +217,7 @@ def submit(args: argparse.Namespace) -> int:
         pushed = proc.git("ls-remote", "origin", f"refs/heads/{branch}").split("\t")[0] if branch else ""
         if pushed != sha:
             raise proc.Fail(f"手元の先端がpushされていない。先に git push -u origin {branch or '<ブランチ>'} を実行する")
-    if argv[:2] == ["sprt", "run"] and not parsed.baseline:
+    if tuple(argv[:2]) in PAIRED and not parsed.baseline:
         # 待っている間や途中で落ちたあとにmainが進んでも、比較元を変えない
         base = "<積んだ時点のmain>" if args.dry_run else github.rows("commits/main", ".")[0]["sha"]
         argv = [*argv, "--baseline", base]
@@ -313,9 +317,11 @@ def tick(args: argparse.Namespace) -> int:
             print(f"[dry-run] #{issue['number']} {issue['title']}")
             return proc.OK
         # 再起動の後は、古い状態ファイルのpidを別のプロセスが使うことがある。更新の途絶も見る
-        # Colabの学習は監視だけが手元で動くので、対局と重なってよい
-        busy = [b for b in heartbeat.read_all() if b.get("alive") and not b.get("stale") and b["kind"] != "colab"]
-        if busy and lane == MATCH:
+        # Colabの学習は監視だけが手元で動くので、対局と重なってよい。NPSの計測とは、
+        # 教師データの送信が重なるので、計測が終わるのを待つ
+        alive = [b for b in heartbeat.read_all() if b.get("alive") and not b.get("stale")]
+        busy = [b for b in alive if (b["kind"] != "colab" if lane == MATCH else b["kind"] == "nps")]
+        if busy:
             _say(f"{busy[0]['kind']}:{busy[0]['name']} が走っているので待つ")
             return proc.OK
         if _update():
@@ -352,7 +358,7 @@ def _run(issue: dict, *, resumed: bool, lock_fd: int) -> int:
         parsed = check(job["argv"])
         lane = lane_of(issue)
         _checkout(job["sha"], lane)
-        if job["argv"][:2] != ["sprt", "run"] and lane == MATCH:
+        if tuple(job["argv"][:2]) not in PAIRED and lane == MATCH:
             # ペアを作らないコマンドは target/ のバイナリで指す。前のジョブのものを使わせない
             _build()
     except (proc.Fail, paths.BadName) as e:
@@ -451,7 +457,9 @@ def _command(argv: list[str], parsed: argparse.Namespace, *, resumed: bool) -> l
     if resumed and argv[:2] == ["sprt", "extend"] and not (paths.SPRT / f"{parsed.name}.result").is_file():
         # 見送りの結果は退避済みで、もう一度延ばすと「結果がない」で止まる。対局だけを続ける
         mode = "--worker"
-    return [sys.executable, str(jobs_dir(MATCH) / "bin" / "hmwr"), *argv, mode]
+    # nps run は切り離しの起動を持たず、いつもその場で走る
+    tail = [] if argv[0] == "nps" else [mode]
+    return [sys.executable, str(jobs_dir(MATCH) / "bin" / "hmwr"), *argv, *tail]
 
 
 def _watch(child: subprocess.Popen, number: int, note: int, area: str, name: str) -> bool:
@@ -504,7 +512,10 @@ def _finish(number: int, job: dict, name: str, code: int, log: Path) -> int:
     """結果をIssueとPRへ書き、Issueを閉じる。"""
     area = job["argv"][0]
     result = (paths.SPSA if area == "spsa" else paths.SPRT) / f"{name}.result"
-    if area not in ("book", COLAB) and result.is_file():
+    if area == "nps" and code == proc.OK:
+        # ```result にしない。SPRTの結果として読まれる
+        state, body = DONE, f"`{name}` の計測が終わった。\n\n{nps.result_file(name).read_text(encoding='utf-8').strip()}"
+    elif area not in ("book", "nps", COLAB) and result.is_file():
         state, body = DONE, f"`{name}` が終わった。\n\n```result\n{result.read_text(encoding='utf-8').strip()}\n```"
     elif area == "book" and code == proc.OK:
         state, body = DONE, f"`{name}` が終わった。"

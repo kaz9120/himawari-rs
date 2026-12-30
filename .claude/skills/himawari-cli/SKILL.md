@@ -83,8 +83,8 @@ hmwr job stop <Issue番号>             止める。待ちなら取り消す
 ```
 
 クラウドのセッションのように、手元で対局できない場所から使う。積めるのは `sprt run`・`sprt net`・
-`sprt extend`・`match run`・`spsa run`・`book mine`・`colab run` である。先端をpushしてから積む。
-`sprt run` の比較元は積んだ時点のmainに固定される。
+`sprt extend`・`match run`・`spsa run`・`book mine`・`nps run`・`colab run` である。先端をpushしてから積む。
+`sprt run` と `nps run` の比較元は積んだ時点のmainに固定される。
 
 `colab run` は別の列に並び、対局と同時に走る。専用機が教師データを送り、Colabの学習を見守る。
 データ、ネット、チェックポイントは専用機の `data/` と `training/checkpoints/` のものを使い、成果物もそこへ入る。
@@ -100,7 +100,7 @@ Issueを閉じる。`hmwr pr merge --sprt <名前>` は、手元に結果ファ�
 
 ネットや定跡の種のようにリポジトリに無いファイルは送られない。専用機の `data/` に先に置く。
 
-専用機の側では `hmwr job install` で常駐を入れ、NPSの計測の前に `hmwr job pause`、終わったら
+専用機の側では `hmwr job install` で常駐を入れ、手でNPSを測る前に `hmwr job pause`、終わったら
 `hmwr job resume` を打つ。
 
 ```
@@ -155,6 +155,18 @@ hmwr bench board <名前> --runs 7 --log <名前>-board   盤面操作だけを�
 1回あたりのnsを出す。測るのは `hmwr build pair` が隣に置く
 `<バイナリ>.boardbench` である。返り値の検査値が2本で食い違うと終了コード1になる。
 評価関数の推論が混ざらないので、利きの表の維持費のような小さな差を先に見られる。
+
+### 専用機でNPSを比べる
+
+```
+hmwr job submit nps run <名前>                   mainといまのブランチの先端を比べる
+hmwr job submit nps run <名前> --nodes 5000000   探索が変わる変更は、ノード数で打ち切る
+```
+
+ペアを作り、順番を入れ替えながら10周測り、周ごとの比の中央値を返す。対局の列に並ぶので、
+ほかのジョブとは重ならない。列の外の仕事（手で始めたビルド、floodgateの対局、教師データの送信）が
+0.5コアを超えて動いた周は捨てて測り直す。捨てた周が30回に達すると失敗で終わる。
+既定の深さで結果に「探索が変わっている」と出たら、`--nodes` を付けて積み直す。
 
 ### スレッド数を決める
 

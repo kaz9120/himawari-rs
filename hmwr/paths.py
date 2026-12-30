@@ -17,6 +17,7 @@ LOGS = REPO / "data" / "logs"
 NETS = REPO / "data" / "nets"
 SPRT = REPO / "data" / "sprt"
 SPSA = REPO / "data" / "spsa"
+NPS = REPO / "data" / "nps"  # NPSの計測の結果
 BOOK = REPO / "data" / "book"
 TRAIN = REPO / "data" / "train"
 STATUS = REPO / "data" / "status"  # 状態ファイル
@@ -34,7 +35,7 @@ RUNS = REPO / "training" / "runs"
 # 書き込みのある置き場の名前。テストはこの全部を一時ディレクトリへ移す
 # （tests/conftest.py）。置き場を足したらここにも足す
 PLACES = (
-    "BIN", "LOGS", "NETS", "SPRT", "SPSA", "BOOK", "TRAIN", "STATUS",
+    "BIN", "LOGS", "NETS", "SPRT", "SPSA", "NPS", "BOOK", "TRAIN", "STATUS",
     "PROFILE", "LEDGER", "RAW", "CHECKPOINTS", "RUNS",
 )  # fmt: skip
 
