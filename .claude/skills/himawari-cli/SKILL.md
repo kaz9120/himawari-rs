@@ -74,6 +74,27 @@ hmwr match show <名前>                途中経過・結果（sprt show と同
 `--stop pairs:500` の実行を `pairs:1000` で続きから積める。記録のない
 古い棋譜を続けるときは、ログの起動行で条件を確かめてから `--adopt` を付ける。
 
+### 実験専用機に走らせる
+
+```
+hmwr job submit sprt run <名前> --noninferiority   いまのブランチの先端で積む
+hmwr job list                         実行中と待ち
+hmwr job stop <Issue番号>             止める。待ちなら取り消す
+```
+
+クラウドのセッションのように、手元で対局できない場所から使う。積めるのは `sprt run`・`sprt net`・
+`sprt extend`・`match run`・`spsa run`・`book mine` である。先端をpushしてから積む。
+`sprt run` の比較元は積んだ時点のmainに固定される。
+
+依頼はIssueになり、専用機が古い順に1件ずつ走らせる。途中経過は、走らせ始めたときのコメントを
+30分ごとに書き直して伝える。終わると、結果をIssueと、そのブランチの開いているPRへコメントして
+Issueを閉じる。`hmwr pr merge --sprt <名前>` は、手元に結果ファイルが無ければこのコメントを読む。
+
+ネットや定跡の種のようにリポジトリに無いファイルは送られない。専用機の `data/` に先に置く。
+
+専用機の側では `hmwr job install` で常駐を入れ、NPSの計測の前に `hmwr job pause`、終わったら
+`hmwr job resume` を打つ。
+
 ### 探索定数をSPSAで回す
 
 ```
