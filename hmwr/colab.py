@@ -107,7 +107,8 @@ class Vm:
         code, out, err = self.cli("new", "-s", self.session, *(["--gpu", gpu] if gpu != "cpu" else []))
         if code != 0 or not self.exists():
             detail = (scrub(out.decode("utf-8", "replace")) + err).strip()
-            kind = NoCapacity if "503" in detail else proc.Fail
+            # 借りられるVMの数の上限に当たると precondition failed で断られる。前のVMが止まれば借りられる
+            kind = NoCapacity if "503" in detail or "precondition failed" in detail else proc.Fail
             raise kind(f"{gpu}のVMを借りられない\n{detail}")
 
     def stop(self) -> None:

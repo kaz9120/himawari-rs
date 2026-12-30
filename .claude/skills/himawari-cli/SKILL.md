@@ -83,8 +83,16 @@ hmwr job stop <Issue番号>             止める。待ちなら取り消す
 ```
 
 クラウドのセッションのように、手元で対局できない場所から使う。積めるのは `sprt run`・`sprt net`・
-`sprt extend`・`match run`・`spsa run`・`book mine` である。先端をpushしてから積む。
+`sprt extend`・`match run`・`spsa run`・`book mine`・`colab run` である。先端をpushしてから積む。
 `sprt run` の比較元は積んだ時点のmainに固定される。
+
+`colab run` は別の列に並び、対局と同時に走る。専用機が教師データを送り、Colabの学習を見守る。
+データ、ネット、チェックポイントは専用機の `data/` と `training/checkpoints/` のものを使い、成果物もそこへ入る。
+Issueを閉じるとColabのVMも止まり、引き取っていない成果物は消える。
+
+```
+hmwr job submit colab run net train <名前> --data <名前>
+```
 
 依頼はIssueになり、専用機が古い順に1件ずつ走らせる。途中経過は、走らせ始めたときのコメントを
 30分ごとに書き直して伝える。終わると、結果をIssueと、そのブランチの開いているPRへコメントして
@@ -320,6 +328,9 @@ VMを借りてから止めるまでは `hmwr` が受け持つ。VMはジョブ�
 Colabには自分で作ったVMを保存する機能がない。環境は `scripts/colab/bootstrap.sh` と
 `scripts/colab/requirements.txt` が毎回同じ手順で作る。ライブラリの版を変えるときは
 `requirements.in` を直し、`requirements.txt` を作り直す。
+
+同時に借りられるVMは1台である（2026-12-30の実測）。先のVMが動いている間とGPUに空きがない間は、
+`--wait-gpu` の分だけ待つ。
 
 途中経過は30分ごとに手元へ引き取る。VMが消えたら借り直し、続きから走る。
 手元の実行が止まったときは、同じコマンドをもう一度流すとVMのジョブにつなぎ直す。

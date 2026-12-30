@@ -73,4 +73,5 @@ def test_the_server_answers_only_known_paths(monkeypatch):
 
 def test_the_agents_log_to_their_own_files():
     assert launchd.plist(serve.AGENT, ["serve"])["StandardOutPath"].endswith("/serve-launchd.log")
-    assert job.plist()["StandardOutPath"].endswith("/job-launchd.log")
+    assert job.plist("match")["StandardOutPath"].endswith("/job-launchd.log")
+    assert job.plist("colab")["StandardOutPath"].endswith("/colab-launchd.log")
