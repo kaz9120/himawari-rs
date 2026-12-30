@@ -87,11 +87,32 @@ def test_physical_cores_reads_lscpu_on_linux(monkeypatch, cores):
     assert calls == [["lscpu", "-p=Core,Socket"]]
 
 
-def test_physical_cores_reads_sysctl_on_macos(monkeypatch, cores):
+M4_PRO = """hw.physicalcpu: 14
+hw.nperflevels: 2
+hw.perflevel0.physicalcpu: 10
+hw.perflevel0.name: Performance
+hw.perflevel1.physicalcpu: 4
+hw.perflevel1.name: Efficiency
+"""
+M6 = """hw.physicalcpu: 12
+hw.nperflevels: 3
+hw.perflevel0.physicalcpu: 2
+hw.perflevel0.name: Super
+hw.perflevel1.physicalcpu: 4
+hw.perflevel1.name: Performance
+hw.perflevel2.physicalcpu: 6
+hw.perflevel2.name: Efficiency
+"""
+INTEL = "hw.physicalcpu: 8\nhw.model: MacBookPro16,1\n"
+
+
+@pytest.mark.parametrize(("out", "want"), [(M4_PRO, 10), (M6, 6), (INTEL, 8)])
+def test_physical_cores_skips_efficiency_cores_on_macos(monkeypatch, cores, out, want):
+    """高効率コアだけを除く。段の数は機種で違う。"""
     monkeypatch.setattr(config.platform, "system", lambda: "Darwin")
-    calls = cores((0, " 10 \n", ""))
-    assert config.physical_cores() == 10
-    assert calls == [["sysctl", "-n", "hw.perflevel0.physicalcpu"]]
+    calls = cores((0, out, ""))
+    assert config.physical_cores() == want
+    assert calls == [["sysctl", "hw"]]
 
 
 def test_physical_cores_falls_back_when_the_command_is_missing(monkeypatch, cores):
