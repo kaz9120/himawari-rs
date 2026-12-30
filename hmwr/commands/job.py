@@ -338,6 +338,8 @@ def _run(issue: dict, *, resumed: bool, lock_fd: int) -> int:
         _label(number, RUNNING)
     note = _comment(number, "続きから走らせる。" if resumed else "走らせ始めた。")
     log = paths.log("job", str(number))
+    # SIGINTを無視する設定は子へ引き継がれ、止める合図が届かなくなる。既定へ戻しておく
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     argv = _command(job["argv"], parsed, resumed=resumed)
     with open(log, "ab") as out:
         child = subprocess.Popen(

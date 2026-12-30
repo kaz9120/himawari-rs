@@ -49,9 +49,10 @@ def machine(monkeypatch, tmp_path):
     monkeypatch.setattr(job, "_checkout", lambda sha: None)
     monkeypatch.setattr(job, "_build", lambda: None)
     monkeypatch.setattr(job, "WATCH", 0.05)
-    handler = signal.getsignal(signal.SIGTERM)
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
     yield lambda code: monkeypatch.setattr(job, "_command", lambda *a, **kw: [sys.executable, "-c", code])
-    signal.signal(signal.SIGTERM, handler)
+    for s, handler in handlers.items():
+        signal.signal(s, handler)
 
 
 @pytest.mark.parametrize(
@@ -150,6 +151,7 @@ def test_a_failed_job_shows_the_tail_without_local_paths(api, machine):
 
 def test_closing_the_issue_stops_the_children(api, machine, tmp_path):
     calls, answers = api
+    started = time.monotonic()
     answers["issues/7"] = [{"state": "closed"}]
     pid = tmp_path / "pid"
     machine(
@@ -157,6 +159,7 @@ def test_closing_the_issue_stops_the_children(api, machine, tmp_path):
         "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
         f"pathlib.Path({str(pid)!r}).write_text(str(c.pid)); time.sleep(60)"
     )
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # シェルの & で起動したときの状態
     # 孫ができる前に閉じたと見えると、止まることを確かめられない
     real = github.rows
     github.rows = lambda path, jq=".[]": real(path, jq) if pid.is_file() and pid.read_text() else [{"state": "open"}]
@@ -170,6 +173,7 @@ def test_closing_the_issue_stops_the_children(api, machine, tmp_path):
         time.sleep(0.05)
     assert not heartbeat._alive(int(pid.read_text()))
     assert ("PUT", "issues/7/labels", {"labels": ["experiment"]}) in calls
+    assert time.monotonic() - started < job.GRACE  # 強制終了を待たずに止まった
 
 
 def test_a_surviving_child_keeps_the_lock(tmp_path):
