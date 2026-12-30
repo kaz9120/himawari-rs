@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.7](https://github.com/kaz9120/himawari-rs/compare/v0.62.6...v0.62.7) (2026-12-30)
+
+
+### その他の変更
+
+* Colabの空き待ちで通信が切れてもVMを残さない ([#1110](https://github.com/kaz9120/himawari-rs/issues/1110)) ([b0d7e79](https://github.com/kaz9120/himawari-rs/commit/b0d7e798b7d3f21ee3649852505ba4831011fea4))
+
 ## [0.62.6](https://github.com/kaz9120/himawari-rs/compare/v0.62.5...v0.62.6) (2026-12-30)
 
 
