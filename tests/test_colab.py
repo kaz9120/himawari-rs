@@ -43,6 +43,7 @@ class FakeColab:
         self.alive: set[str] = set()
         self.calls: list[tuple[str, ...]] = []
         self.full = 0  # この回数だけ、空きがないと断る
+        self.refusal = "Backend returned HTTP 503 while allocating L4"
         self.bin = root.parent / "shims"
         self.bin.mkdir()
         for name, body in SHIMS.items():
@@ -59,7 +60,7 @@ class FakeColab:
             return 0, b"Current balance: 1.00 compute units\n", ""
         if op == "new" and self.full > 0:
             self.full -= 1
-            return 1, b"", "Backend returned HTTP 503 while allocating L4"
+            return 1, b"", self.refusal
         if op == "new":
             self.alive.add(args[2])
             return 0, b"", ""
@@ -222,10 +223,17 @@ def test_sha256_reads_only_the_limit(tmp_path):
     assert colab._sha256(f, 3) == hashlib.sha256(b"abc").hexdigest()
 
 
-def test_waits_for_a_free_gpu(fake, model, monkeypatch):
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "Backend returned HTTP 503 while allocating L4",
+        "Allocation refused (precondition failed). This can mean too many active sessions",
+    ],
+)
+def test_waits_for_a_free_gpu(fake, model, monkeypatch, refusal):
     put(paths.TRAIN / "s.psv", os.urandom(400))
     far = colab.remote(paths.TRAIN / "o.psv")
     fake_job(monkeypatch, f"sh -c 'cp {colab.remote(paths.TRAIN / 's.psv')} {far}; echo x > {far}.done'")
-    fake.full = 2
+    fake.full, fake.refusal = 2, refusal
     assert cmd.run(run_args("data", "relabel", "o", "--in", "s", "--model", model)) == proc.OK
     assert len([c for c in fake.calls if c[0] == "new"]) == 3
