@@ -21,7 +21,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: [claude/project-thread-899hyh]
   workflow_dispatch:
     inputs:
       tag:
@@ -68,15 +67,14 @@ jobs:
             rustflags: "-C target-cpu=x86-64-v2 -C target-feature=+crt-static"
             bin: himawari.exe
           # macos-14のランナーは廃止された（2026-11、v0.60.2〜v0.61.0の添付が止まった）
-          - os: ubuntu-latest
+          - os: macos-15
             name: macos-arm64
             rustflags: ""
             bin: himawari
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.name == 'macos-arm64' && 1 || 30 }}
     steps:
       - if: matrix.name == 'macos-arm64'
-        run: sleep 300
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
