@@ -252,8 +252,13 @@ def read_result(path: Path) -> dict[str, str]:
     鍵の有無は確かめない。古い実行の結果には timeloss などが無いので、
     要る鍵の検査は呼び出し側が持つ。
     """
+    return parse_result(path.read_text(encoding="utf-8"))
+
+
+def parse_result(text: str) -> dict[str, str]:
+    """結果ファイルの中身を、鍵と値の組にする。"""
     fields = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         key, sep, value = line.partition("=")
         if sep:
             fields[key] = value

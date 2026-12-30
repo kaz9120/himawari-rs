@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from .. import github, paths, proc, sprt_log
+from . import job
 
 KINDS = {"chore": "その他", "strength": "棋力向上"}
 FRONT_MATTER_RE = re.compile(r"\A---\n.*?\n---\n", re.S)
@@ -48,7 +49,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         "merge",
         help="squashの本文とSPRTの結果を検査してからマージする",
         description="squashで入るコミットの件名と本文を組み立て、入れ子の半角括弧を検査する。"
-        "strengthなら data/sprt/<名前>.result がH1で、本文の SPRT: トレーラが結果と"
+        "strengthなら data/sprt/<名前>.result（無ければジョブのIssueの結果）がH1で、本文の SPRT: トレーラが結果と"
         "一致することも確かめる。CIが緑で、全部通ったらsquashでマージし、GitHubのブランチを"
         "消す。手元のブランチは残す。--dry-run では検査だけ行い、マージしない。",
     )
@@ -227,6 +228,9 @@ def merge(args: argparse.Namespace) -> int:
         path = paths.SPRT / f"{args.sprt}.result"
         if path.is_file():
             result = sprt_log.read_result(path)
+        else:
+            # 対局は実験専用機で走る。結果はジョブのIssueにある
+            result = job.result_of(args.sprt)
     subject, body = squash_message(pr)
     if args.body_file:
         # 研究ブランチは数十件のコミットを持つ。全部をつなげた本文は、古いコミットの
