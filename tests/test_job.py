@@ -10,7 +10,7 @@ import time
 import pytest
 
 from hmwr import cli, github, heartbeat, paths, proc
-from hmwr.commands import job
+from hmwr.commands import job, nps
 
 SHA = "a" * 40
 RESULT = "name=x\ndecision=H1\nelo=+5.8\ngames=20496\n"
@@ -221,6 +221,54 @@ def test_tick_does_not_wait_for_colab(api, monkeypatch):
     monkeypatch.setattr(job, "_run", lambda *a, **kw: 42)
     heartbeat.Heartbeat("colab", "train")
     assert cli.main(["job", "tick"]) == 42
+
+
+NPS = ["nps", "run", "x"]
+
+
+def test_submit_pins_the_baseline_of_a_speed_test(api, monkeypatch):
+    calls, answers = api
+    answers["commits/main"] = [{"sha": "b" * 40}]
+    git = {"branch": "fix/x", "rev-parse": SHA, "ls-remote": f"{SHA}\tr"}
+    monkeypatch.setattr(proc, "git", lambda *a: git[a[0]])
+    assert cli.main(["job", "submit", *NPS]) == proc.OK
+    assert job.parse({"body": calls[0][2]["body"]})["argv"] == [*NPS, "--baseline", "b" * 40]
+
+
+def test_training_does_not_start_during_a_speed_test(api, monkeypatch):
+    """教師データの送信がCPUを使う。"""
+    _, answers = api
+    answers["issues?"] = answers["issues/7"] = [_issue(TRAIN)]
+    monkeypatch.setattr(job, "_run", lambda *a, **kw: pytest.fail("重ねて走らせた"))
+    heartbeat.Heartbeat("nps", "x")
+    assert cli.main(["job", "tick", "--lane", "colab"]) == proc.OK
+
+
+def test_a_finished_speed_test_reports_the_table(api, machine):
+    calls, answers = api
+    file = nps.result_file("x")
+    machine(f"import pathlib; p = pathlib.Path({str(file)!r}); p.parent.mkdir(parents=True); p.write_text('**+1.00%**')")
+    assert job._run(_issue(NPS), resumed=False, lock_fd=0) == proc.OK
+    comments = [c for c in calls if c[1].endswith("/comments")]
+    assert comments[-1][1] == "issues/9/comments" and "**+1.00%**" in comments[-1][2]["body"]
+    assert calls[-1][2]["labels"] == ["experiment", "done"]
+    # 同じ名前のSPRTの結果として読まれない
+    answers["issues?"] = [_issue(NPS, title="job: nps run x", state="closed")]
+    answers["issues/7/comments"] = [{"body": comments[1][2]["body"], "user": {"login": github.owner()}}]
+    assert job.result_of("x") is None
+
+
+def test_a_failed_speed_test_does_not_report_an_old_result(api, machine):
+    calls, _ = api
+    nps.result_file("x").parent.mkdir(parents=True)
+    nps.result_file("x").write_text("前の結果", encoding="utf-8")
+    machine("import sys; sys.exit(3)")
+    assert job._run(_issue(NPS), resumed=False, lock_fd=0) == proc.RUNTIME
+    assert "前の結果" not in "".join(str(c) for c in calls)
+
+
+def test_a_speed_test_takes_no_launch_mode():
+    assert job._command(NPS, job.check(NPS), resumed=True)[2:] == NPS
 
 
 def test_an_interrupted_extension_is_not_extended_again():

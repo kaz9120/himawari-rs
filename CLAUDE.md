@@ -40,12 +40,13 @@ gh api -X GET search/issues -f q='repo:kaz9120/himawari-rs is:pr is:closed <語>
 | 仕事 | 場所 | 入口 |
 |---|---|---|
 | コードの変更、ビルド、テスト、PR | クラウドのセッション | `hmwr` |
-| SPRT、対局、SPSA、定跡の採掘 | 実験専用機（Mac mini M6、高効率コアを除いて6コア、RAM 16GB） | `hmwr job submit …` |
+| SPRT、対局、SPSA、定跡の採掘、NPSの比較 | 実験専用機（Mac mini M6、高効率コアを除いて6コア、RAM 16GB） | `hmwr job submit …` |
 | 学習、教師の付け直し | Google Colab。専用機が教師データを送り、見守る | `hmwr job submit colab run …` |
 
 - クラウドのセッションで対局と計測をしない。CPUを他と分け合うので、切れ負けが出てNPSも乱れる
 - 専用機は対局の列と学習の列を持ち、列ごとに古い順に1件ずつ走らせる。Colabで同時に借りられるVMは1台である。
-  NPSを測る前に `hmwr job pause` で止め、終わったら `hmwr job resume` で戻す
+  NPSは `hmwr job submit nps run <名前>` で対局の列に積む。専用機で直接測るときは、
+  前に `hmwr job pause` で止め、終わったら `hmwr job resume` で戻す
 - 専用機の対局は並列5で、10+0.1なら約260ペア/時、10,000ペアで約38時間かかる（20局からの概算）。
   この文書とスキルにあるほかの所要時間、NPS、RAMの数値は、断りがなければ M4 Pro（Pコア10、RAM 48GB）で測った。
   別の機械では測り直してから使う
