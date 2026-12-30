@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.6](https://github.com/kaz9120/himawari-rs/compare/v0.62.5...v0.62.6) (2026-12-30)
+
+
+### その他の変更
+
+* floodgateにつながらないとき、レートの取得をやり直す ([#1105](https://github.com/kaz9120/himawari-rs/issues/1105)) ([a0521c7](https://github.com/kaz9120/himawari-rs/commit/a0521c75d1573d22b268cf0cd16f3e2cba716995))
+
 ## [0.62.5](https://github.com/kaz9120/himawari-rs/compare/v0.62.4...v0.62.5) (2026-12-30)
 
 
