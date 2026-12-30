@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.4](https://github.com/kaz9120/himawari-rs/compare/v0.62.3...v0.62.4) (2026-12-30)
+
+
+### その他の変更
+
+* M6のスーパーコアと高性能コアを合わせて数える ([#1095](https://github.com/kaz9120/himawari-rs/issues/1095)) ([fcabb8d](https://github.com/kaz9120/himawari-rs/commit/fcabb8d02fb60f4cbf9c481091ca378a199e5d6b))
+
 ## [0.62.3](https://github.com/kaz9120/himawari-rs/compare/v0.62.2...v0.62.3) (2026-12-30)
 
 
