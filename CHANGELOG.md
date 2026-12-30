@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.3](https://github.com/kaz9120/himawari-rs/compare/v0.62.2...v0.62.3) (2026-12-30)
+
+
+### その他の変更
+
+* 実験専用機に対局を積む hmwr job を足す ([#1092](https://github.com/kaz9120/himawari-rs/issues/1092)) ([c23c0e2](https://github.com/kaz9120/himawari-rs/commit/c23c0e2b24bf269d443bc52e75c02e4534df638c))
+
 ## [0.62.2](https://github.com/kaz9120/himawari-rs/compare/v0.62.1...v0.62.2) (2026-12-29)
 
 
