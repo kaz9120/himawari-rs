@@ -230,7 +230,7 @@ def show(args: argparse.Namespace) -> int:
 
 def stop(args: argparse.Namespace) -> int:
     issue = github.rows(f"issues/{args.number}", ".")[0]
-    labels = {x["name"] for x in issue["labels"]}
+    labels = _labels(issue)
     if EXPERIMENT not in labels or not labels & {QUEUED, RUNNING}:
         raise proc.Fail(f"#{args.number} は待ちでも実行中でもない", proc.USAGE)
     if args.dry_run:
@@ -281,10 +281,10 @@ def tick(args: argparse.Namespace) -> int:
         except OSError:
             # 前の回の子がまだ走っている。子もロックを持つので、親だけが消えても重ならない
             return proc.OK
-        running = issues(RUNNING)
-        issue = (running or issues(QUEUED) or [None])[0]
+        issue = _next()
         if issue is None:
             return proc.OK
+        resumed = RUNNING in _labels(issue)
         if args.dry_run:
             print(f"[dry-run] #{issue['number']} {issue['title']}")
             return proc.OK
@@ -297,7 +297,25 @@ def tick(args: argparse.Namespace) -> int:
         if _update():
             _say("常駐のコードを新しいmainへ揃えた。次の回から走らせる")
             return proc.OK
-        return _run(issue, resumed=bool(running), lock_fd=fh.fileno())
+        return _run(issue, resumed=resumed, lock_fd=fh.fileno())
+
+
+def _labels(issue: dict) -> set[str]:
+    return {x["name"] for x in issue["labels"]}
+
+
+def _next() -> dict | None:
+    """走りかけを先に、無ければ待ちの先頭を返す。
+
+    一覧は反映が遅れ、終わったばかりのIssueが running のまま並ぶことがある。
+    同じジョブを二度走らせないよう、1件ずつ読み直して確かめる。
+    """
+    for state in (RUNNING, QUEUED):
+        for listed in issues(state):
+            issue = github.rows(f"issues/{listed['number']}", ".")[0]
+            if issue["state"] == "open" and state in _labels(issue) and _ours(issue):
+                return issue
+    return None
 
 
 def _run(issue: dict, *, resumed: bool, lock_fd: int) -> int:

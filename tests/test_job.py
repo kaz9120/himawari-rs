@@ -16,9 +16,12 @@ SHA = "a" * 40
 RESULT = "name=x\ndecision=H1\nelo=+5.8\ngames=20496\n"
 
 
-def _issue(argv, *, number=7, login=None, title="job: sprt run x", state="open", **extra):
+def _issue(argv, *, number=7, login=None, title="job: sprt run x", state="open", label="queued", **extra):
     body = f"依頼\n\n```json\n{json.dumps({'schema': 1, 'argv': argv, 'sha': SHA, 'pr': 9, **extra})}\n```\n"
-    return {"number": number, "title": title, "body": body, "state": state, "user": {"login": login or github.owner()}}
+    return {
+        "number": number, "title": title, "body": body, "state": state,
+        "labels": [{"name": "experiment"}, {"name": label}], "user": {"login": login or github.owner()},
+    }  # fmt: skip
 
 
 @pytest.fixture
@@ -187,9 +190,17 @@ def test_a_surviving_child_keeps_the_lock(tmp_path):
         os.kill(child, signal.SIGKILL)
 
 
+def test_a_job_that_just_finished_is_not_taken_again(api):
+    """一覧の反映は遅れる。終わったIssueがまだ running で並ぶ。"""
+    _, answers = api
+    answers["issues?"] = [_issue(["sprt", "run", "x"], label="running")]
+    answers["issues/7"] = [_issue(["sprt", "run", "x"], label="done", state="closed")]
+    assert job._next() is None
+
+
 def test_tick_waits_for_a_manual_run(api, monkeypatch, capsys):
     _, answers = api
-    answers["issues?"] = [_issue(["sprt", "run", "x"])]
+    answers["issues?"] = answers["issues/7"] = [_issue(["sprt", "run", "x"])]
     monkeypatch.setattr(job, "_run", lambda *a, **kw: pytest.fail("重ねて走らせた"))
     heartbeat.Heartbeat("match", "manual")
     assert cli.main(["job", "tick"]) == proc.OK
@@ -198,7 +209,7 @@ def test_tick_waits_for_a_manual_run(api, monkeypatch, capsys):
 
 def test_tick_does_not_wait_for_colab(api, monkeypatch):
     _, answers = api
-    answers["issues?"] = [_issue(["sprt", "run", "x"])]
+    answers["issues?"] = answers["issues/7"] = [_issue(["sprt", "run", "x"])]
     monkeypatch.setattr(job, "_update", lambda: False)
     monkeypatch.setattr(job, "_run", lambda *a, **kw: 42)
     heartbeat.Heartbeat("colab", "train")
