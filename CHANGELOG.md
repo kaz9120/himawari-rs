@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.9](https://github.com/kaz9120/himawari-rs/compare/v0.62.8...v0.62.9) (2026-12-30)
+
+
+### その他の変更
+
+* hmwr data relabelにAobaZeroのONNXで勝率を付ける裏側を足す ([#1086](https://github.com/kaz9120/himawari-rs/issues/1086)) ([588ea73](https://github.com/kaz9120/himawari-rs/commit/588ea738d1588afd9870089d9e13ca7cc33d808b))
+
 ## [0.62.8](https://github.com/kaz9120/himawari-rs/compare/v0.62.7...v0.62.8) (2026-12-30)
 
 
