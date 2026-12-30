@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import datetime
 import re
+import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -26,6 +28,8 @@ from .tools import floodgate
 
 PLAYER_RE = re.compile(r"^(?P<base>.+/x/\d{4})/player/(?P<player>[^/]+)\.html$")
 SERIES = {"daily": "prating", "two_weeks": "prating14"}
+# つながらないときに、やり直す前に待つ秒数。wdoorは一時的に応答しないことがある（#1082）
+RETRY_WAITS = (10, 30)
 
 
 @dataclass(frozen=True)
@@ -44,17 +48,27 @@ def csv_urls(player_url: str) -> dict[str, str]:
 
 
 def fetch(url: str) -> str | None:
-    """CSVの中身を返す。404はNone。"""
+    """CSVの中身を返す。404はNone。
+
+    接続の失敗とタイムアウトは、間を空けてやり直す。サーバーがエラーの状態を
+    返したときは、やり直さずに失敗とする。
+    """
     request = urllib.request.Request(url, headers={"User-Agent": floodgate.USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return None
-        raise proc.Fail(f"取得に失敗した: {url}\n{e}") from e
-    except (urllib.error.URLError, TimeoutError) as e:
-        raise proc.Fail(f"取得に失敗した: {url}\n{e}") from e
+    waits = list(RETRY_WAITS)
+    while True:
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise proc.Fail(f"取得に失敗した: {url}\n{e}") from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            if not waits:
+                raise proc.Fail(f"取得に失敗した: {url}\n{e}") from e
+            wait = waits.pop(0)
+            print(f"{wait}秒後にやり直す: {url}（{e}）", file=sys.stderr)
+            time.sleep(wait)
 
 
 def parse(text: str) -> dict[str, int]:
