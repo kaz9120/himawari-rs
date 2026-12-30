@@ -21,12 +21,13 @@ from . import (
     net,
     pr,
     report,
+    serve,
     sprt,
     spsa,
     status,
 )
 
-MODULES = (status, build, match, sprt, spsa, job, measure, net, data, colab, book, kifu, analyze, diag, ci, pr, doc, report, clean)
+MODULES = (status, build, match, sprt, spsa, job, serve, measure, net, data, colab, book, kifu, analyze, diag, ci, pr, doc, report, clean)
 
 __all__ = [
     "MODULES",
@@ -46,6 +47,7 @@ __all__ = [
     "net",
     "pr",
     "report",
+    "serve",
     "sprt",
     "spsa",
     "status",

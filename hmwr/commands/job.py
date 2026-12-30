@@ -18,7 +18,6 @@ import contextlib
 import fcntl
 import json
 import os
-import plistlib
 import re
 import signal
 import subprocess
@@ -28,7 +27,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-from .. import config, github, heartbeat, paths, proc, sprt_log
+from .. import config, github, heartbeat, launchd, paths, proc, sprt_log
 
 EXPERIMENT, QUEUED, RUNNING, DONE, FAILED = "experiment", "queued", "running", "done", "failed"
 SCHEMA = 1
@@ -500,33 +499,15 @@ def resume(args: argparse.Namespace) -> int:
     return proc.OK
 
 
-def _plist_path() -> Path:
-    return Path.home() / "Library" / "LaunchAgents" / f"{AGENT}.plist"
-
-
 def plist() -> dict:
-    log = str(paths.LOGS / "job-launchd.log")
-    return {
-        "Label": AGENT,
-        # 走っている間はスリープさせない
-        "ProgramArguments": [
-            "/usr/bin/caffeinate", "-i", sys.executable, str(paths.REPO / "bin" / "hmwr"), "job", "tick",
-        ],  # fmt: skip
-        "WorkingDirectory": str(paths.REPO),
-        "StartInterval": INTERVAL,
-        "RunAtLoad": True,
+    return launchd.plist(
+        AGENT, ["job", "tick"],
+        StartInterval=INTERVAL,
         # 対局の持ち時間を乱さないよう、バックグラウンドの絞りを受けない種別にする
-        "ProcessType": "Standard",
+        ProcessType="Standard",
         # 止めるとき、子が状態を書いて終わるのを待つ
-        "ExitTimeOut": GRACE * 2 + 10,
-        "EnvironmentVariables": {
-            "HOME": str(Path.home()),
-            "LANG": "ja_JP.UTF-8",
-            "PATH": os.environ.get("PATH", ""),
-        },
-        "StandardOutPath": log,
-        "StandardErrorPath": log,
-    }
+        ExitTimeOut=GRACE * 2 + 10,
+    )  # fmt: skip
 
 
 def _link(source: Path, link: Path, *, dry_run: bool) -> None:
@@ -559,25 +540,10 @@ def install(args: argparse.Namespace) -> int:
     if not dry and proc.git("branch", "--show-current") != "main":
         raise proc.Fail("mainをチェックアウトしたクローンで実行する")
     _prepare(dry_run=dry)
-    if dry:
-        print(f"[dry-run] {_plist_path()} を書き、launchctl bootstrap で常駐させる")
-        return proc.OK
-    paths.LOGS.mkdir(parents=True, exist_ok=True)
-    _plist_path().parent.mkdir(parents=True, exist_ok=True)
-    with open(_plist_path(), "wb") as fh:
-        plistlib.dump(plist(), fh)
-    domain = f"gui/{os.getuid()}"
-    proc.succeeds(["launchctl", "bootout", f"{domain}/{AGENT}"])
-    proc.run(["launchctl", "bootstrap", domain, str(_plist_path())])
-    print(f"常駐させた: {AGENT}（{INTERVAL}秒おき）")
+    launchd.install(plist(), dry_run=dry)
     return proc.OK
 
 
 def uninstall(args: argparse.Namespace) -> int:
-    if args.dry_run:
-        print(f"[dry-run] launchctl bootout {AGENT} と {_plist_path()} の削除")
-        return proc.OK
-    proc.succeeds(["launchctl", "bootout", f"gui/{os.getuid()}/{AGENT}"])
-    _plist_path().unlink(missing_ok=True)
-    print(f"常駐を外した: {AGENT}")
+    launchd.uninstall(AGENT, dry_run=args.dry_run)
     return proc.OK

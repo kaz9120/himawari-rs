@@ -95,6 +95,14 @@ Issueを閉じる。`hmwr pr merge --sprt <名前>` は、手元に結果ファ�
 専用機の側では `hmwr job install` で常駐を入れ、NPSの計測の前に `hmwr job pause`、終わったら
 `hmwr job resume` を打つ。
 
+```
+hmwr serve                            実験の画面を http://127.0.0.1:8790 に出す
+hmwr serve --install                  常駐させる
+```
+
+画面は見るだけで、実行中・待ち・過去の対局・学習の記録が並ぶ。認証を持たないので、
+外へ出すときはCloudflare Accessを前に置く。
+
 ### 探索定数をSPSAで回す
 
 ```
