@@ -142,7 +142,7 @@ jobs:
       # release-pleaseが作ったリリースへ添付する。
       # bodyを渡さないので、生成済みのリリースノートはそのまま残る。
       # workflow_dispatchの動作確認（tagなし）では添付しない
-      - if: (startsWith(github.ref, 'refs/tags/') || inputs.tag != '') && hashFiles('himawari-*.zip') != ''
+      - if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ env.TAG }}
