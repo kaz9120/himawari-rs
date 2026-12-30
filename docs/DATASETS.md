@@ -24,6 +24,7 @@
 | `data/nets/pool1_2ep_minatt256c.hmwr`（`.best`） | 現行ネットの、FTを並べ替える前のもの | 70MB×2 |
 | `data/profile/perm_pool1_2ep_minatt256c.txt` | FTの並べ替えの順 | 小 |
 | `data/models/dlshogi/` | 付け直しに使うdlshogi 2021版のONNX | 105MB |
+| `data/models/aobazero/` | 付け直しに使うAobaZero 2025年選手権版のONNX。[配布ページ](https://github.com/yssaya/dlshogi_aoba/releases/tag/v1)から取り直せる。重みはパブリックドメイン | 323MB |
 | `data/book/strong.seeds` | 定跡を掘るときの種 | 12MB |
 | `training/runs/` | 学習の記録。`hmwr net show` が読む | 4MB |
 | `data/spsa/` | SPSAの対象一覧と結果 | 53MB |

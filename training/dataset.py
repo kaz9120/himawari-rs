@@ -224,11 +224,17 @@ class RankLoader:
     乱数を消費するのは先読みスレッドだけなので、seedで決まるバッチの列は
     先読みの有無で変わらない。
 
+    preload_stepsを渡すと、そのステップ数で引く行だけを、ファイルを頭から
+    1回読んでメモリへ集める。引く群と順序は渡さないときと同じである。
+    ファイルがメモリに載らない機械では、ランダム読みのままだとディスク待ちが
+    律速になる（ColabのT4で約2,800局面/秒だった）。1億局面で約3GB使う。
+
     予備バイト（b[39]）は親からの手数の偶奇で、呼び出し側はこれで
     評価値を親視点の符号へ戻す。
     """
 
-    def __init__(self, path, groups_per_step, seed=0, prefetch=2, effect_inputs=False):
+    def __init__(self, path, groups_per_step, seed=0, prefetch=2, effect_inputs=False,
+                 preload_steps=0):
         size = os.path.getsize(path)
         if size % 120 != 0:
             raise ValueError(f"ファイルサイズが120の倍数でない: {size}")
@@ -240,10 +246,35 @@ class RankLoader:
         # 利きの入力特徴。処置群は兄弟局面にも同じ特徴を立てる
         self.effect_inputs = effect_inputs
         self._queue = None
+        self._rows = self._preload(path, preload_steps) if preload_steps else None
+        self._step = 0
+
+    def _draw(self):
+        return np.sort(self.rng.integers(0, self.n, size=self.batch))
+
+    def _preload(self, path, steps, block=1 << 20):
+        idx = np.concatenate([self._draw() for _ in range(steps)])
+        order = np.argsort(idx, kind="stable")
+        idx = idx[order]
+        rows = np.empty((len(idx), 120), dtype=np.uint8)
+        with open(path, "rb") as fh:
+            for start in range(0, self.n, block):
+                buf = np.fromfile(fh, dtype=np.uint8, count=min(block, self.n - start) * 120)
+                lo, hi = np.searchsorted(idx, (start, start + block))
+                rows[order[lo:hi]] = buf.reshape(-1, 120)[idx[lo:hi] - start]
+        return rows
+
+    def _read(self):
+        if self._rows is None:
+            return np.array(self.data[self._draw()])
+        at = self._step * self.batch
+        if at >= len(self._rows):
+            raise IndexError(f"preload_stepsより多く引いた: {self._step + 1}")
+        self._step += 1
+        return self._rows[at:at + self.batch]
 
     def _sample_now(self):
-        idx = np.sort(self.rng.integers(0, self.n, size=self.batch))
-        recs = np.array(self.data[idx]).reshape(-1, 40)
+        recs = self._read().reshape(-1, 40)
         parity = torch.from_numpy(recs[:, 39].astype(np.float32).copy())
         arrays = to_tensors(extract(
             recs.tobytes(), 0.0, 0, 0, True, effect_inputs=self.effect_inputs,

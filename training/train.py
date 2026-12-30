@@ -74,6 +74,10 @@ def main():
         help="1ステップに引くランキング群の数",
     )
     p.add_argument(
+        "--rank-preload", action="store_true",
+        help="使うランキング群だけを先にメモリへ集める。群のファイルがメモリに載らない機械で使う",
+    )
+    p.add_argument(
         "--rank-alpha", type=float, default=1.0,
         help="ランキング損失の重み",
     )
@@ -421,6 +425,7 @@ def main():
     if args.rank_data:
         rank_loader = RankLoader(
             args.rank_data, args.rank_batch, seed=args.seed, effect_inputs=eff_inputs,
+            preload_steps=total_steps - step if args.rank_preload else 0,
         )
         print(f"ランキング群: {rank_loader.n}群 ({args.rank_data})", file=sys.stderr)
 

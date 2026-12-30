@@ -97,9 +97,12 @@ def registry() -> Path:
     return RUNS / "registry.tsv"
 
 
-def dl_model() -> Path:
-    """DL系モデルによる付け直しの既定のモデル。"""
-    return MODELS / "dlshogi" / "model-dr2_exhi.onnx"
+def dl_model(labeler: str = "dlshogi") -> Path:
+    """DL系モデルによる付け直しの、裏側ごとの既定のモデル。"""
+    return {
+        "dlshogi": MODELS / "dlshogi" / "model-dr2_exhi.onnx",
+        "aobazero": MODELS / "aobazero" / "20250407_235846_model_resnet30x384_relu_060.onnx",
+    }[labeler]
 
 
 def release_bin(name: str) -> Path:

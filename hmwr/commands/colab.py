@@ -102,8 +102,8 @@ def _plan_train(inner: list[str], args: argparse.Namespace) -> Job:
 
 
 def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
-    if args.in_place or args.labeler != "dlshogi":
-        raise proc.Fail("Colabで付け直せるのは --labeler dlshogi で、--in-place は使えない", proc.USAGE)
+    if args.in_place or args.labeler == "rescale":
+        raise proc.Fail("Colabでの付け直しに --labeler rescale と --in-place は使えない", proc.USAGE)
     out = paths.TRAIN / f"{paths.check_name(args.name)}.psv"
     part = dataops._part(out)
     cond = dataops.part_record(part)
@@ -113,7 +113,7 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
         argv=argv,
         inputs=[
             Item(dataops._single_input(args), args.limit * colab.PSV_BYTES if args.limit else None),
-            Item(paths.REPO / args.model),
+            Item(paths.REPO / dataops.relabel_model(args)),
         ],
         state=[cond],
         partial={part: out},
