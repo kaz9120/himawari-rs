@@ -689,6 +689,11 @@ def make_labeler(args: argparse.Namespace):
             f"モデルがない: {paths.rel(model)}\n"
             "配布元からライセンスに同意して取得し、この場所へ置く（Issue #556）"
         )
+    if args.labeler == "aobazero" and args.device == "cuda":
+        from .tools import relabel_bench
+
+        relabel_bench.run(_single_input(args), model, cuda=True)
+        raise proc.Fail("計測だけで終わる")
     try:
         cls = {"dlshogi": dl_relabel.DlshogiLabeler, "aobazero": dl_relabel.AobaZeroLabeler}[args.labeler]
         return cls(model, args.device, args.precision)
