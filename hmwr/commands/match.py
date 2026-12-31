@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .. import conditions, config, heartbeat, paths, proc, sprt_log
+from ..tools import book_ref
 
 # 異常終了からの再開を数える上限。判定に至らないまま無限に試し続けない
 MAX_RETRY = 20
@@ -86,6 +87,13 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     t.add_argument("--cand-build", metavar="名前", help="candidate側のビルド")
     t.add_argument("--base-net", metavar="名前", help="baseline側の評価関数。data/nets/<名前>.hmwr")
     t.add_argument("--cand-net", metavar="名前", help="candidate側の評価関数")
+    t.add_argument(
+        "--base-book",
+        metavar="名前",
+        help="baseline側の定跡。data/book/<名前>.db。無ければ book-v<番号>（配布した定跡）と "
+        f"{book_ref.PETABOOK}（やねうら王の公開定跡の抜粋）は取ってくる",
+    )
+    t.add_argument("--cand-book", metavar="名前", help="candidate側の定跡")
     t.add_argument(
         "--opt", action="append", default=[], metavar="Name=Value", help="両側のUSIオプション"
     )
@@ -251,6 +259,29 @@ def settings(args: argparse.Namespace) -> dict[str, str]:
     return env
 
 
+def _book_file(name: str) -> Path:
+    return paths.BOOK / f"{paths.check_name(name)}.db"
+
+
+def _book_opt(name: str | None) -> tuple[str, ...]:
+    """定跡を読ませるUSIオプション。対局はリポジトリのルートで走るので、相対パスで渡す。"""
+    return (f"BookFile={paths.rel(_book_file(name))}",) if name else ()
+
+
+def require_book(name: str) -> None:
+    """定跡のファイルを揃える。名前から取れるものは取ってくる。"""
+    out = _book_file(name)
+    if out.is_file():
+        return
+    if not book_ref.known(name):
+        raise proc.Fail(f"定跡がない: {paths.rel(out)}")
+    print(f"定跡を取ってくる: {name}", flush=True)
+    try:
+        book_ref.fetch(name, out, paths.REPO / "openings" / book_ref.STARTS)
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        raise proc.Fail(f"定跡を取れない: {name}（{e}）") from e
+
+
 def _stop_pairs(text: str) -> int:
     if text == "sprt":
         return 0
@@ -288,13 +319,13 @@ def spec_from(args: argparse.Namespace) -> Spec:
         base=Player(
             base_build,
             _named(args.base_net, paths.NETS, ".hmwr") if args.base_net else "",
-            tuple(args.base_opt),
+            (*_book_opt(args.base_book), *args.base_opt),
             args.base_odds or "",
         ),
         cand=Player(
             cand_build,
             _named(args.cand_net, paths.NETS, ".hmwr") if args.cand_net else "",
-            tuple(args.cand_opt),
+            (*_book_opt(args.cand_book), *args.cand_opt),
             args.cand_odds or "",
         ),
         opts=tuple(args.opt),
@@ -315,6 +346,8 @@ def run(args: argparse.Namespace) -> int:
 
     def prepare() -> None:
         if not args.dry_run:
+            for name in {args.base_book, args.cand_book} - {None}:
+                require_book(name)
             require_files(spec)
 
     rest = [a for a in args.argv if a not in ("--dry-run", "--foreground")]
