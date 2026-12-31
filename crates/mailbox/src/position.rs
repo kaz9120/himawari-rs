@@ -141,6 +141,32 @@ fn shift_lanes(v: std::simd::Simd<u8, 16>, dr: i8) -> std::simd::Simd<u8, 16> {
     }
 }
 
+/// 16要素の表 `t` をレーンごとの添字 `idx` で引く。16以上の添字のレーンは0になる。
+///
+/// `Simd::swizzle_dyn` と同じ結果を返す。`swizzle_dyn` が使う命令は、標準ライブラリを
+/// ビルドしたときのCPUの機能で決まる。配布される標準ライブラリはx86-64ではSSE2までなので、
+/// `target-cpu` に何を渡しても1要素ずつの表引きに落ちる。ここで `pshufb` を直に使う。
+#[cfg(feature = "stride16")]
+#[inline(always)]
+fn table_lookup(
+    t: std::simd::Simd<u8, 16>,
+    idx: std::simd::Simd<u8, 16>,
+) -> std::simd::Simd<u8, 16> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    {
+        use std::arch::x86_64::{_mm_adds_epu8, _mm_set1_epi8, _mm_shuffle_epi8};
+        // `pshufb` は最上位ビットの立った添字だけを0にする。0x70を飽和加算すると、
+        // 0〜15は下位4ビットを保ったまま最上位ビットが立たず、16以上は立つ
+        // SAFETY: ssse3はtarget_featureで有効。レジスタの中の演算だけで、メモリを触らない
+        unsafe {
+            let i = _mm_adds_epu8(idx.into(), _mm_set1_epi8(0x70));
+            _mm_shuffle_epi8(t.into(), i).into()
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    t.swizzle_dyn(idx)
+}
+
 /// 8升ぶんの利き数に1ずつ足す語。
 const ONES64: u64 = 0x0101_0101_0101_0101;
 
@@ -1240,7 +1266,7 @@ impl Position {
                     let src = column(i32::from(f) - i32::from(dc));
                     // 後手の表は色のビットを反転して引く。相手の駒は16以上になり、表引きが0を返す
                     let idx = if ci == 0 { src } else { src ^ U8::splat(16) };
-                    let t = U8::from_array(tbl).swizzle_dyn(idx);
+                    let t = table_lookup(U8::from_array(tbl), idx);
                     v = v.simd_max(shift_lanes(t, dr));
                 }
                 *cl = v.simd_ne(zero).select(U8::splat(16) - v, zero);
@@ -1701,6 +1727,22 @@ impl Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 専用命令で引く版が、`swizzle_dyn` と同じく16以上の添字を0にすること。
+    #[cfg(feature = "stride16")]
+    #[test]
+    fn table_lookup_matches_scalar_for_every_index() {
+        let tbl: [u8; 16] = std::array::from_fn(|i| (i * 17 + 1) as u8);
+        for start in 0..=255u8 {
+            let idx: [u8; 16] = std::array::from_fn(|i| start.wrapping_add((i * 37) as u8));
+            let want = idx.map(|i| tbl.get(usize::from(i)).copied().unwrap_or(0));
+            assert_eq!(
+                table_lookup(tbl.into(), idx.into()).to_array(),
+                want,
+                "idx={idx:?}"
+            );
+        }
+    }
 
     #[test]
     fn startpos_roundtrip_and_effects() {

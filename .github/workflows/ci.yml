@@ -166,7 +166,7 @@ jobs:
           done
 
 
-  # NNUE推論のAVX2経路を検証する。既定のx86-64ターゲットは
+  # NNUE推論と、盤の利きの表引き（mailbox）のAVX2経路を検証する。既定のx86-64ターゲットは
   # SSE2までで、上のジョブではAVX2経路がコンパイルされない。
   # Cargo.tomlのLTOのままで回す。LTOでビルドしたengineのテストはここで残る
   avx2:
@@ -176,4 +176,4 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test -p himawari-engine --release
+      - run: cargo test -p himawari-engine -p himawari-mailbox --release
