@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.14](https://github.com/kaz9120/himawari-rs/compare/v0.62.13...v0.62.14) (2026-12-31)
+
+
+### その他の変更
+
+* 定跡を、対局が通る手順から先に掘れるようにする ([#1141](https://github.com/kaz9120/himawari-rs/issues/1141)) ([ae8d4b0](https://github.com/kaz9120/himawari-rs/commit/ae8d4b055d2d54ce7b6b4af790d3215f3a5bd31b))
+
 ## [0.62.13](https://github.com/kaz9120/himawari-rs/compare/v0.62.12...v0.62.13) (2026-12-31)
 
 
