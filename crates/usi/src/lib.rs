@@ -7,6 +7,7 @@
 //! ここを参照する。依存はstdと `himawari-core` だけで、配布物の
 //! 依存ゼロは保つ。
 
+pub mod book;
 pub mod game;
 pub mod threadtune;
 pub mod usi_engine;

@@ -11,9 +11,11 @@ from pathlib import Path
 
 from .. import config, paths, proc
 from .. import release as release_mod
-from ..tools import floodgate
+from ..tools import book_ref, floodgate
 
 DB_HEADER = "#YANEURAOU-DB"
+# 評価値を手前の局面へ戻した定跡の名前の末尾
+PROPAGATED = "-prop"
 
 
 def add_parser(sub: argparse._SubParsersAction) -> None:
@@ -88,8 +90,33 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     t.add_argument("--margin", type=int, default=100, metavar="CP", help="最善手との差の上限（既定 100）")
     t.add_argument("--temp", type=float, default=40, metavar="CP", help="手の分布の温度（既定 40）")
     t.add_argument("--min-prob", type=float, default=1e-4, metavar="P", help="到達確率の下限（既定 0.0001）")
+    t.add_argument(
+        "--order", choices=("reach", "own-best"), default="reach",
+        help="掘る順。reachは候補手を全部たどる。own-bestは自分の最善手だけをたどり、"
+        "評価値を手前へ戻しながら最善手を見直す（既定 reach）",
+    )
+    t.add_argument("--openings", metavar="名前", help="own-bestの始点に足す開始局面集。openings/<名前>.txt")
+    t.add_argument(
+        "--replies", metavar="名前",
+        help="own-bestで相手の手を見積もる定跡。自分の候補手に無い応手の先も掘る。"
+        f"{book_ref.PETABOOK_FULL}（やねうら王の公開定跡の全体、約500MB）は取ってくる",
+    )
+    t.add_argument(
+        "--workers", type=int, default=1, metavar="N",
+        help="own-bestで同時に探索する局面数。それぞれが --threads と --hash を使う（既定 1）",
+    )
+    t.add_argument("--from", dest="base", metavar="名前", help="新しく掘り始めるときの土台にする定跡。例 book-v7")
     t.add_argument("--foreground", action="store_true", help="切り離さず走らせる")
     t.set_defaults(func=mine)
+
+    t = ss.add_parser(
+        "propagate",
+        help="末端の評価値を手前の局面へ戻した定跡を作る",
+        description=f"data/book/<名前>.db から data/book/<名前>{PROPAGATED}.db を作る。元の定跡には触らない。"
+        "mineは探索した評価値をそのまま書くので、対局と配布にはこちらを使う。",
+    )
+    t.add_argument("name", metavar="名前")
+    t.set_defaults(func=propagate)
 
     t = ss.add_parser("stats", help="定跡の網羅率を出す")
     t.add_argument("--out", metavar="DB", help="定跡ファイル（既定 data/book/main.db）")
@@ -112,6 +139,49 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
 
 def _db_path(args: argparse.Namespace) -> Path:
     return Path(args.out) if args.out else paths.BOOK / "main.db"
+
+
+def path(name: str) -> Path:
+    return paths.BOOK / f"{paths.check_name(name)}.db"
+
+
+def require(name: str) -> None:
+    """定跡のファイルを揃える。名前から取れるものは取ってきて、作れるものは作る。"""
+    out = path(name)
+    if name.endswith(PROPAGATED):
+        source = path(name.removesuffix(PROPAGATED))
+        if not out.is_file():
+            require(name.removesuffix(PROPAGATED))
+            if proc.run(_propagate_argv(source, out)) != proc.OK:
+                raise proc.Fail(f"定跡を作れない: {name}")
+        elif source.is_file() and source.stat().st_mtime > out.stat().st_mtime:
+            # 掘り足す前の定跡で黙って対局しない
+            raise proc.Fail(
+                f"{paths.rel(out)} が {paths.rel(source)} より古い。"
+                f"hmwr book propagate {source.stem} で作り直す"
+            )
+        return
+    if out.is_file():
+        return
+    if not book_ref.known(name):
+        raise proc.Fail(f"定跡がない: {paths.rel(out)}")
+    print(f"定跡を取ってくる: {name}", flush=True)
+    try:
+        book_ref.fetch(name, out, paths.REPO / "openings" / book_ref.STARTS)
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        raise proc.Fail(f"定跡を取れない: {name}（{e}）") from e
+
+
+def _propagate_argv(source: Path, out: Path, *, dry_run: bool = False) -> list[str]:
+    tool = "target/release/book" if dry_run else _tool()
+    return [tool, "propagate", "--from", str(source), "--out", str(out)]
+
+
+def propagate(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        require(args.name)
+    out = path(args.name + PROPAGATED)
+    return proc.run(_propagate_argv(path(args.name), out, dry_run=args.dry_run), dry_run=args.dry_run)
 
 
 def _tool() -> str:
@@ -228,8 +298,23 @@ def mine(args: argparse.Namespace) -> int:
         if not seeds_file.is_file() and not args.dry_run:
             raise proc.Fail(f"種がない: {paths.rel(seeds_file)}（先に hmwr book seeds {args.seeds}）")
         argv += ["--seeds", str(seeds_file)]
+    if args.order == "own-best":
+        argv += ["--order", args.order, "--workers", str(args.workers)]
+        if args.openings:
+            argv += ["--openings", str(paths.REPO / "openings" / f"{paths.check_name(args.openings)}.txt")]
+        if args.replies:
+            argv += ["--replies", str(path(args.replies))]
+            if not args.dry_run:
+                require(args.replies)
+    elif args.openings or args.replies or args.workers != 1:
+        raise proc.Fail("--openings・--replies・--workers には --order own-best が要る", proc.USAGE)
     if not net.is_file() and not args.dry_run:
         raise proc.Fail(f"評価関数がない: {net}")
+    if args.base and args.dry_run:
+        print(f"[dry-run] {paths.rel(out)} が無ければ {paths.rel(path(args.base))} を写す")
+    elif args.base and not out.is_file():
+        require(args.base)
+        shutil.copyfile(path(args.base), out)
     log = paths.log("book", args.name)
     if args.foreground or args.dry_run:
         return proc.run(argv, dry_run=args.dry_run, log=log)

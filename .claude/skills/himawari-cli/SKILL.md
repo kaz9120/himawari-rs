@@ -417,6 +417,15 @@ hmwr book release <DB> <番号> --apply
 `data/book/` に無ければ、配布した定跡（`book-v<番号>`）と、やねうら王の公開定跡の抜粋（`petabook233`）は
 取ってくる。既定の開始局面集では定跡が引かれないので、`--openings fg3500_ply6` を付ける。
 
+`book mine` は探索した評価値をそのまま書く。対局と配布には、評価値を手前の局面へ戻した
+`<名前>-prop` を使う。対局の `--cand-book` に渡せば作られ、`hmwr book propagate <名前>` でも作れる。
+新しく掘るときは、自分の最善手と相手の実際に指しそうな手だけをたどる次の形を使う。
+
+```
+hmwr job submit book mine <名前> --from book-v7 --order own-best --openings fg3500_ply6 \
+  --replies petabook233-full --threads 1 --workers 6 --hash 512 --max-positions <局面数>
+```
+
 `kifu rate` は対局者ページのグラフの元データを読む。初日からの全履歴が入って
 いるので、いつ取っても同じ系列になる。`--csv` で全履歴、`--days N` で直近の
 日数を変えられる。強さの指標はこの値である。CSVは年ごとに分かれており、

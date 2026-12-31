@@ -2,6 +2,7 @@
 
 - `book-v<番号>`: このリポジトリのReleaseで配った定跡
 - `petabook233`: やねうら王が公開した新ペタショック定跡（2025年5月、225万局面）からの抜粋
+- `petabook233-full`: その全体。対局には使わず、掘るときに相手の手を見積もるのに使う
 
 公開の定跡は全部を読むと、対局のプロセスごとに1GBを超える。自分の手番は最善手だけ、
 相手の手番は最善手との差がMARGIN以内の手をたどり、対局で通りうる局面だけを抜き出す。
@@ -27,6 +28,7 @@ RELEASE_URL = "https://github.com/kaz9120/himawari-rs/releases/download/{tag}/{a
 RELEASE_RE = re.compile(r"^book-v[1-9]\d*$")
 
 PETABOOK = "petabook233"
+PETABOOK_FULL = "petabook233-full"
 PETABOOK_URL = (
     "https://github.com/yaneurao/YaneuraOu/releases/download/new_petabook233/new_petabook_20250505c.7z"
 )
@@ -220,17 +222,21 @@ def download(url: str, path: Path, sha256: str = "") -> None:
 
 
 def known(name: str) -> bool:
-    return name == PETABOOK or RELEASE_RE.match(name) is not None
+    return name in (PETABOOK, PETABOOK_FULL) or RELEASE_RE.match(name) is not None
 
 
 def fetch(name: str, out: Path, starts: Path) -> None:
     """名前の定跡をoutへ置く。"""
     out.parent.mkdir(parents=True, exist_ok=True)
-    if name != PETABOOK:
+    if name not in (PETABOOK, PETABOOK_FULL):
         download(RELEASE_URL.format(tag=name, asset="book.db"), out)
         return
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         archive = Path(tmp) / "book.7z"
         download(PETABOOK_URL, archive, PETABOOK_SHA256)
         subprocess.run(["7zz", "x", "-y", "-bso0", "-bsp0", f"-o{tmp}", str(archive)], check=True)
-        write(extract(read(Path(tmp) / "user_book1.db"), read_starts(starts)), out)
+        full = Path(tmp) / "user_book1.db"
+        if name == PETABOOK_FULL:
+            full.replace(out)
+        else:
+            write(extract(read(full), read_starts(starts)), out)

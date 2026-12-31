@@ -3,8 +3,6 @@
 //! stdin読み取りスレッド＋コマンドループ＋探索スレッド分離。
 //! 出力は行単位でロックしてflushする。
 
-mod book;
-
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -14,7 +12,7 @@ use himawari_core::{Position, SFEN_STARTPOS};
 use himawari_engine::nnue::NnueNetwork;
 use himawari_engine::{EngineOptions, Limits, ThreadPool};
 
-use book::{Book, BookOptions, BookParams};
+use himawari_usi::book::{Book, BookOptions, BookParams};
 
 const ENGINE_NAME: &str = "Himawari";
 const ENGINE_AUTHOR: &str = "Kazumasa Yamamoto";
