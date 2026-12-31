@@ -11,6 +11,13 @@
 //!   book seed    棋譜に現れた局面を種にして定跡へ足す
 //!   book refresh 定跡が持つ局面はそのままに、指し手と評価値を引き直す
 //!   book stats   plyごとの網羅率を数える
+//!   book propagate 末端の評価値を手前の局面へ戻した定跡を書く
+//!
+//! mineは `--order own-best` で、自分が最善手だけを指すとみなして掘る。自分の
+//! 次善手の先は対局で通らないので、最善手の評価が下がって入れ替わるまで掘らない。
+//! 評価値を手前へ戻しながら進むので、最善手は掘るたびに見直される
+//! （`himawari_tools::book_tree`）。出力には探索した評価値をそのまま残し、
+//! エンジンに読ませる定跡は `book propagate --from <db> --out <db>` で作る。
 //!
 //! `book --help` でサブコマンドと有効なオプションの一覧を出す。配布バイナリ
 //! だけを持つ環境では、このコメントの代わりにそちらを読む（issue #624）。
@@ -88,6 +95,7 @@ use std::sync::{Arc, Mutex};
 
 use himawari_core::{Color, MoveList, Position, SFEN_STARTPOS, generate_legal};
 use himawari_engine::{EngineOptions, Limits, ThreadPool};
+use himawari_tools::book_tree::{Line, Order, Replies, Start, Target, Tree, starts_from_openings};
 use himawari_tools::stop_file::StopFile;
 
 struct Config {
@@ -116,6 +124,17 @@ struct Config {
     temp: f64,
     /// mineが掘る到達確率の下限
     min_prob: f64,
+    /// mineが、自分は最善手だけを指すとみなして掘るか
+    own_best: bool,
+    /// own-bestの始点に足す開始局面集。1行1局面
+    openings: Option<String>,
+    /// own-bestで相手の手を見積もる定跡と、その評価値から確率を作る温度cp
+    replies: Option<String>,
+    reply_temp: f64,
+    /// own-bestで同時に探索する局面数。それぞれがthreadsとhash_mbを持つ
+    workers: usize,
+    /// propagateが読む定跡
+    from: Option<String>,
 }
 
 /// 1局面ぶんの候補手。(指し手, 評価値, 予想応手) を評価値の降順で持つ。
@@ -1242,6 +1261,234 @@ fn mine(cfg: &Config) -> std::io::Result<()> {
     Ok(())
 }
 
+/// digの途中経過。探索している間は手放し、結果を足すときと次を選ぶときだけ握る。
+struct Digging {
+    tree: Tree,
+    /// 掘る順に並べた待ち。末尾から取り出す
+    queue: Vec<Target>,
+    /// 探索中の局面と、探索しても候補手が出なかった局面
+    busy: HashSet<String>,
+    running: usize,
+    searched: usize,
+    /// 待ちを作り直してから足した局面数
+    since_plan: usize,
+    done: Option<String>,
+    error: Option<std::io::Error>,
+}
+
+/// 自分の最善手だけをたどって、対局が通る見込みの大きい局面から順に掘る。
+///
+/// 局面を足すたびに手前の評価値が変わりうるので、待ちは `--save-every` 局面ごとに
+/// 作り直す。`--workers` 個の探索が、それぞれ別の局面を同時に読む。
+fn dig(cfg: &Config) -> std::io::Result<()> {
+    eprintln!(
+        "BookGen: mine order=own-best max_ply={} width={} depth={} nodes={} workers={} threads={} hash={}MB max={} margin={} temp={} min_prob={} openings={} replies={} reply_temp={}",
+        cfg.max_ply,
+        cfg.width,
+        cfg.depth,
+        cfg.nodes,
+        cfg.workers,
+        cfg.threads,
+        cfg.hash_mb,
+        cfg.max_positions,
+        cfg.margin,
+        cfg.temp,
+        cfg.min_prob,
+        cfg.openings.as_deref().unwrap_or("-"),
+        cfg.replies.as_deref().unwrap_or("-"),
+        cfg.reply_temp,
+    );
+    let mut starts = vec![Start {
+        prob: 1.0,
+        ply: 0,
+        key: book_key(&Position::from_sfen(SFEN_STARTPOS).expect("startpos")),
+    }];
+    if let Some(path) = &cfg.openings {
+        let text = std::fs::read_to_string(path)?;
+        starts.extend(starts_from_openings(&text).map_err(std::io::Error::other)?);
+    }
+    let order = Order {
+        temp: cfg.temp,
+        max_ply: cfg.max_ply,
+        min_prob: cfg.min_prob,
+    };
+    let mut tree = Tree::load(&cfg.out)?;
+    if let Some(path) = &cfg.replies {
+        tree.use_replies(Replies::load(path, cfg.reply_temp)?)
+            .map_err(std::io::Error::other)?;
+    }
+    if !tree.is_empty() {
+        eprintln!("再開: {} から {}局面を読み込みました", cfg.out, tree.len());
+    }
+    let stop = match &cfg.stop_file {
+        Some(p) => StopFile::at(PathBuf::from(p)),
+        None => StopFile::beside(Path::new(&cfg.out)),
+    };
+    stop.clear_stale();
+    eprintln!("止めるには: touch {}", stop.path().display());
+
+    let pools = (0..cfg.workers)
+        .map(|_| make_pool(cfg))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let started = std::time::Instant::now();
+    let state = Mutex::new(Digging {
+        tree,
+        queue: Vec::new(),
+        busy: HashSet::new(),
+        running: 0,
+        searched: 0,
+        since_plan: 0,
+        done: None,
+        error: None,
+    });
+    std::thread::scope(|scope| {
+        for (pool, sink) in &pools {
+            let (state, starts, order, stop) = (&state, &starts, &order, &stop);
+            scope.spawn(move || {
+                while let Some(target) = next_target(state, starts, order, stop, cfg) {
+                    let found = Position::from_sfen(&format!("{} 1", target.key))
+                        .map(|pos| prune_by_margin(search_lines(&pos, cfg, pool, sink), cfg.margin))
+                        .unwrap_or_default();
+                    let mut s = state.lock().expect("state");
+                    s.running -= 1;
+                    // 候補手が出ない局面（詰みなど）はbusyに残し、二度と選ばない
+                    if found.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = record(&mut s, &target, found, cfg, started.elapsed().as_secs())
+                    {
+                        s.error = Some(e);
+                    }
+                }
+            });
+        }
+    });
+    for (pool, _) in pools {
+        pool.quit();
+    }
+
+    let s = state.into_inner().expect("state");
+    if let Some(e) = s.error {
+        return Err(e);
+    }
+    s.tree.save(&cfg.out)?;
+    eprintln!(
+        "{} に {}局面を書き出しました（今回{}局面を探索、{}秒）。止まった理由: {}",
+        cfg.out,
+        s.tree.len(),
+        s.searched,
+        started.elapsed().as_secs(),
+        s.done.as_deref().unwrap_or("-"),
+    );
+    if stop.requested() {
+        stop.consume();
+        eprintln!("同じコマンドで再開できる");
+    }
+    Ok(())
+}
+
+/// 次に掘る局面を1つ取り出す。掘り終えたらNoneを返す。
+fn next_target(
+    state: &Mutex<Digging>,
+    starts: &[Start],
+    order: &Order,
+    stop: &StopFile,
+    cfg: &Config,
+) -> Option<Target> {
+    loop {
+        {
+            let mut s = state.lock().expect("state");
+            if s.done.is_some() || s.error.is_some() {
+                return None;
+            }
+            if stop.requested() {
+                s.done = Some("停止ファイルを見つけた".to_string());
+                return None;
+            }
+            if s.tree.len() + s.running >= cfg.max_positions {
+                // 探索中の局面が候補手なしで終わると枠が空くので、終わりは待って決める
+                if s.running == 0 {
+                    s.done = Some(format!("--max-positions {} に達した", cfg.max_positions));
+                    return None;
+                }
+            } else {
+                if s.queue.is_empty() || s.since_plan >= cfg.save_every {
+                    let limit = cfg.save_every + cfg.workers;
+                    s.queue = s.tree.targets(starts, order, &s.busy, limit);
+                    s.queue.reverse();
+                    s.since_plan = 0;
+                }
+                if let Some(t) = s.queue.pop() {
+                    s.busy.insert(t.canon.clone());
+                    s.running += 1;
+                    return Some(t);
+                }
+                if s.running == 0 {
+                    s.done = Some(format!("到達確率が --min-prob {} を下回った", cfg.min_prob));
+                    return None;
+                }
+            }
+        }
+        // ほかの探索が終わると、その先に掘る局面が出る
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// 探索の結果を木へ足し、区切りごとに書き出す。
+fn record(
+    s: &mut Digging,
+    target: &Target,
+    found: Lines,
+    cfg: &Config,
+    secs: u64,
+) -> std::io::Result<()> {
+    eprintln!(
+        "[{:>6}局面 {secs:>6}s] ply={:>2} 確率={:.2e} 手={} 評価={} 候補{}",
+        s.tree.len() + 1,
+        target.ply,
+        target.prob,
+        found[0].0,
+        found[0].1,
+        found.len(),
+    );
+    let lines = found
+        .into_iter()
+        .map(|(mv, value, ponder)| Line {
+            mv,
+            ponder,
+            value,
+            depth: cfg.depth,
+        })
+        .collect();
+    s.tree
+        .insert(&target.key, lines)
+        .map_err(std::io::Error::other)?;
+    s.busy.remove(&target.canon);
+    s.searched += 1;
+    s.since_plan += 1;
+    if s.searched.is_multiple_of(cfg.save_every) {
+        s.tree.save(&cfg.out)?;
+        eprintln!("  途中書き出し: {}局面（{secs}秒）", s.tree.len());
+    }
+    Ok(())
+}
+
+/// 末端の評価値を手前の局面へ戻した定跡を書く。元の定跡には触らない。
+fn propagate(cfg: &Config) -> std::io::Result<()> {
+    let from = cfg.from.as_deref().unwrap_or_default();
+    let tree = Tree::load(from)?;
+    if tree.is_empty() {
+        return Err(std::io::Error::other(format!("{from} に定跡がない")));
+    }
+    tree.save_propagated(&cfg.out)?;
+    println!(
+        "{from} の{}局面の評価値を手前へ戻し、{} へ書いた",
+        tree.len(),
+        cfg.out
+    );
+    Ok(())
+}
+
 fn generate(cfg: &Config) -> std::io::Result<()> {
     // 生成条件をログの先頭に残す。定跡は非決定的に生成され、
     // 評価関数にも依存するため、どの設定で作ったかを後から追えないと
@@ -1471,6 +1718,7 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("mine", "到達確率の高い局面から順に掘る"),
     ("refresh", "局面の集合は変えずに、指し手と評価値を引き直す"),
     ("stats", "plyごとの網羅率を数える"),
+    ("propagate", "末端の評価値を手前の局面へ戻した定跡を書く"),
 ];
 
 /// パーサが受け付けるフラグと一行の説明。一覧と実装のずれはテストが見る。
@@ -1485,6 +1733,18 @@ const FLAGS: &[(&str, &str)] = &[
     ("--seeds", "mineの種の局面と出現率のファイル"),
     ("--temp", "mineが評価値から手の分布を作る温度cp（既定 40）"),
     ("--min-prob", "mineが掘る到達確率の下限（既定 0.0001）"),
+    (
+        "--order",
+        "mineが掘る順。reachは全候補手をたどり、own-bestは自分の最善手だけをたどる（既定 reach）",
+    ),
+    ("--openings", "own-bestの始点に足す開始局面集"),
+    ("--replies", "own-bestで相手の手を見積もる定跡"),
+    (
+        "--reply-temp",
+        "--replies の評価値から手の確率を作る温度cp（既定 10）",
+    ),
+    ("--workers", "own-bestで同時に探索する局面数（既定 1）"),
+    ("--from", "propagateが読む定跡"),
     ("--width", "各局面で記録する候補手数（既定 4）"),
     ("--full-ply", "全合法手を展開する深さ（既定 0）"),
     ("--depth", "探索の深さ（既定 24）"),
@@ -1549,8 +1809,15 @@ fn parse(args: &[String]) -> Result<(&'static str, Config), String> {
         seeds: None,
         temp: 40.0,
         min_prob: 1e-4,
+        own_best: false,
+        openings: None,
+        replies: None,
+        reply_temp: 10.0,
+        workers: 1,
+        from: None,
     };
     let mut threads_given = false;
+    let mut order = "reach".to_string();
     let mut i = 1;
     while i < args.len() {
         // --games だけは値を複数取る。ディレクトリとファイルを混ぜて渡せる
@@ -1584,6 +1851,24 @@ fn parse(args: &[String]) -> Result<(&'static str, Config), String> {
             "--margin" => cfg.margin = val.parse().unwrap_or(cfg.margin),
             "--stop-file" => cfg.stop_file = Some(val),
             "--seeds" => cfg.seeds = Some(val),
+            "--openings" => cfg.openings = Some(val),
+            "--replies" => cfg.replies = Some(val),
+            "--reply-temp" => {
+                cfg.reply_temp = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|t| *t > 0.0)
+                    .ok_or_else(|| format!("--reply-temp は正の数: {val}"))?;
+            }
+            "--from" => cfg.from = Some(val),
+            "--order" => order = val,
+            "--workers" => {
+                cfg.workers = val
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("--workers は1以上の整数: {val}"))?;
+            }
             "--temp" => {
                 cfg.temp = val
                     .parse::<f64>()
@@ -1604,6 +1889,24 @@ fn parse(args: &[String]) -> Result<(&'static str, Config), String> {
             other => return Err(format!("不明な引数: {other}")),
         }
         i += 2;
+    }
+    if sub == "mine" {
+        cfg.own_best = match order.as_str() {
+            "own-best" => true,
+            "reach" => false,
+            _ => return Err(format!("--order は reach か own-best: {order}")),
+        };
+        if cfg.own_best && cfg.seeds.is_some() {
+            return Err("--order own-best は --seeds でなく --openings で始点を渡す".to_string());
+        }
+        if !cfg.own_best && (cfg.openings.is_some() || cfg.replies.is_some() || cfg.workers > 1) {
+            return Err(
+                "--openings・--replies・--workers には --order own-best が要る".to_string(),
+            );
+        }
+    }
+    if sub == "propagate" && cfg.from.is_none() {
+        return Err("propagate には --from が要る".to_string());
     }
     if sub == "seed" {
         // マルチスレッド探索は同じ局面でも選ぶ手が揺れる。決定論を優先して
@@ -1640,7 +1943,9 @@ fn main() {
     }
     let result = match sub {
         "seed" => seed(&cfg),
+        "mine" if cfg.own_best => dig(&cfg),
         "mine" => mine(&cfg),
+        "propagate" => propagate(&cfg),
         "refresh" => refresh(&cfg),
         "stats" => stats(&cfg),
         _ => generate(&cfg),
@@ -1947,6 +2252,56 @@ P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
 
     /// mineは確率の高い種を初期局面の子より先に掘り、上限を増やすと続きから掘る。
     #[test]
+    fn dig_searches_distinct_positions_and_resumes() {
+        let dir = temp_dir("dig");
+        let out = dir.join("book.db").to_string_lossy().into_owned();
+        let args = |max: &str| {
+            let given = [
+                "mine",
+                "--order",
+                "own-best",
+                "--out",
+                &out,
+                "--width",
+                "2",
+                "--depth",
+                "1",
+                "--hash",
+                "1",
+                "--threads",
+                "1",
+                "--workers",
+                "3",
+                "--save-every",
+                "2",
+                "--max-positions",
+                max,
+            ];
+            parse_args(&given).expect("解ける").1
+        };
+        dig(&args("7")).expect("1回目");
+        assert_eq!(Tree::load(&out).expect("読める").len(), 7);
+        dig(&args("12")).expect("2回目");
+        let text = std::fs::read_to_string(&out).expect("読める");
+        let keys: Vec<&str> = text.lines().filter(|l| l.starts_with("sfen ")).collect();
+        assert_eq!(keys.len(), 12, "続きから5局面を足す");
+        assert_eq!(
+            keys.iter().collect::<HashSet<_>>().len(),
+            12,
+            "同じ局面を2度掘らない"
+        );
+        std::fs::remove_dir_all(&dir).expect("片付け");
+    }
+
+    #[test]
+    fn dig_flags_are_checked_together() {
+        assert!(parse_err(&["mine", "--workers", "2"]).contains("own-best"));
+        assert!(parse_err(&["mine", "--order", "own-best", "--seeds", "x"]).contains("--openings"));
+        assert!(parse_err(&["mine", "--order", "x"]).contains("--order"));
+        assert!(parse_err(&["propagate"]).contains("--from"));
+    }
+
+    #[test]
     fn mine_digs_by_probability_and_resumes() {
         let dir = temp_dir("mine");
         let seeds = dir.join("seeds.txt");
@@ -1973,6 +2328,12 @@ P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
             seeds: Some(seeds.to_string_lossy().into()),
             temp: 40.0,
             min_prob: 1e-4,
+            own_best: false,
+            openings: None,
+            replies: None,
+            reply_temp: 10.0,
+            workers: 1,
+            from: None,
         };
         mine(&cfg).expect("1回目");
         let book = Book::load(&out).expect("読める");
@@ -2014,6 +2375,12 @@ P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
             seeds: None,
             temp: 40.0,
             min_prob: 1e-4,
+            own_best: false,
+            openings: None,
+            replies: None,
+            reply_temp: 10.0,
+            workers: 1,
+            from: None,
         };
         let seeds = collect_seeds(&collect_csa_files(&cfg.games).expect("列挙"), 24).seeds;
         assert_eq!(seeds.len(), 5);
@@ -2056,9 +2423,9 @@ P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
         let text = usage();
         for (name, _) in SUBCOMMANDS {
             assert!(text.contains(*name), "使い方に {name} が無い");
-            // --games を要るのはseedだけなので、4つを同じ形で通せる
+            // 入力が要るのはseedとpropagateだけなので、全部を同じ形で通せる
             assert!(
-                parse_args(&[name, "--games", "x"]).is_ok(),
+                parse_args(&[name, "--games", "x", "--from", "y"]).is_ok(),
                 "{name} を受け付けない"
             );
         }
