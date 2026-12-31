@@ -72,6 +72,27 @@ def test_relabel_limit_stops_early(tmp_path):
     assert dst.stat().st_size == 120
 
 
+def test_ranges_joined_equal_the_whole(train):
+    """範囲に分けて付け直した出力を順につなぐと、全体を1回で付け直した出力になる。"""
+    (train / "s.psv").write_bytes(records([10, -20, 30, -40, 50]))
+    argv = ["--in", "s", "--labeler", "rescale", "--scale", "300"]
+    assert cli.main(["data", "relabel", "all", *argv]) == proc.OK
+    assert cli.main(["data", "relabel", "a", *argv, "--count", "2"]) == proc.OK
+    assert cli.main(["data", "relabel", "b", *argv, "--start", "2"]) == proc.OK
+    assert (train / "a.psv").stat().st_size == 80
+    joined = (train / "a.psv").read_bytes() + (train / "b.psv").read_bytes()
+    assert joined == (train / "all.psv").read_bytes()
+    done = json.loads((train / "b.psv.done").read_text())
+    assert done["commands"][0].endswith(" --start 2")
+
+
+@pytest.mark.parametrize("extra", [["--start", "5"], ["--limit", "1", "--start", "1"], ["--count", "0"]])
+def test_ranges_outside_the_input_are_refused(train, extra):
+    argv = ["data", "relabel", "t", "--in", "s", "--labeler", "rescale", *extra]
+    assert cli.main(argv) != proc.OK
+    assert not (train / "t.psv").exists()
+
+
 @pytest.fixture
 def train(tmp_path, monkeypatch):
     train = tmp_path / "train"

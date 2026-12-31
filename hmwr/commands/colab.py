@@ -28,6 +28,13 @@ REFUSALS = 3
 OFFLINE_LIMIT = 6 * 3600
 
 
+def gpus(text: str) -> list[str]:
+    names = text.split(",")
+    if bad := [x for x in names if x not in GPUS]:
+        raise argparse.ArgumentTypeError(f"知らないGPU: {'、'.join(bad)}（使えるもの: {'、'.join(GPUS)}）")
+    return names
+
+
 def add_parser(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("colab", help="Google ColabのGPUで学習と付け直しを走らせる")
     ss = p.add_subparsers(dest="sub", metavar="<操作>")
@@ -39,7 +46,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         "切り離して走り、進み具合は hmwr status に出る。途中で止まったら、同じコマンドをもう一度流すと続きから走る。"
         "コードは最後のコミットを送るので、変更は先にコミットする（pushは要らない）。",
     )
-    t.add_argument("--gpu", choices=GPUS, default="L4", help="VMのGPU（既定 L4）")
+    t.add_argument("--gpu", type=gpus, default=["L4"], metavar="GPU[,GPU…]",
+                   help=f"VMのGPU（{'・'.join(GPUS)}。既定 L4）。L4,T4 のように並べると、空いている最初のものを借りる")  # fmt: skip
     t.add_argument("--pull-every", type=int, default=30, metavar="分", help="途中の成果物を引き取る間隔（既定 30）")
     t.add_argument("--restarts", type=int, default=3, metavar="N", help="VMが消えたとき借り直す回数（既定 3）")
     t.add_argument("--wait-gpu", type=int, default=180, metavar="分", help="GPUの空きを待つ上限（既定 180）。待つ間はCUが減らない")
@@ -105,6 +113,7 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
     if args.in_place or args.labeler == "rescale":
         raise proc.Fail("Colabでの付け直しに --labeler rescale と --in-place は使えない", proc.USAGE)
     out = paths.TRAIN / f"{paths.check_name(args.name)}.psv"
+    start, count = dataops.relabel_range(args)
     part = dataops._part(out)
     cond = dataops.part_record(part)
     argv = _with_default(_with_default(inner, "--device", "cuda"), "--precision", "fp16")
@@ -112,7 +121,7 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
         name=args.name,
         argv=argv,
         inputs=[
-            Item(dataops._single_input(args), args.limit * colab.PSV_BYTES if args.limit else None),
+            Item(dataops._single_input(args), count * colab.PSV_BYTES if count else None, start * colab.PSV_BYTES),
             Item(paths.REPO / dataops.relabel_model(args)),
         ],
         state=[cond],
@@ -127,9 +136,10 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
 def run(args: argparse.Namespace) -> int:
     job = plan(args.inner)
     if args.dry_run:
-        print(f"[dry-run] VM: {colab.session_name(job.name)}（{args.gpu}）")
+        print(f"[dry-run] VM: {colab.session_name(job.name)}（{'か'.join(args.gpu)}）")
         for item in job.inputs:
-            print(f"[dry-run] 送る: {paths.rel(item.path)}" + (f" の先頭 {item.limit:,}バイト" if item.limit else ""))
+            where = f" の {item.offset:,}バイト目から" if item.offset else " の先頭" if item.limit else ""
+            print(f"[dry-run] 送る: {paths.rel(item.path)}{where}" + (f" {item.limit:,}バイト" if item.limit else ""))
         print(f"[dry-run] VMで: {colab.command_line(job.argv)}")
         for path in [*job.state, *job.partial, *job.outputs]:
             print(f"[dry-run] 引き取る: {paths.rel(path)}")
@@ -138,6 +148,8 @@ def run(args: argparse.Namespace) -> int:
     for item in job.inputs:
         if not item.path.is_file():
             raise proc.Fail(f"入力がない: {paths.rel(item.path)}")
+        if item.offset and not item.size:
+            raise proc.Fail(f"範囲が入力の外にある: {paths.rel(item.path)}")
     done = job.outputs[0]
     if done.is_file() and "--force" not in job.argv:
         raise proc.Fail(f"出力が既にある: {paths.rel(done)}\n名前を変えるか、--force を付ける")
@@ -164,7 +176,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"{time.strftime('%m-%d %H:%M:%S')} {line}", flush=True)
 
     vm = Vm(job.name, report)
-    with heartbeat.running("colab", job.name, log=log, detail={"gpu": args.gpu}) as beat, beat.keepalive():
+    with heartbeat.running("colab", job.name, log=log, detail={"gpu": ",".join(args.gpu)}) as beat, beat.keepalive():
         for attempt in range(args.restarts + 1):
             try:
                 code = _attempt(vm, job, args, beat)
@@ -207,7 +219,7 @@ def _wait_for_vm(vm: Vm, args: argparse.Namespace, beat) -> None:
         try:
             # 前の回の要求が通っていれば、それを使う
             if not vm.exists():
-                vm.create(args.gpu)
+                _create_any(vm, args.gpu)
             return
         except proc.Fail as e:
             waitable = isinstance(e, (NoCapacity, Unreachable))
@@ -220,11 +232,26 @@ def _wait_for_vm(vm: Vm, args: argparse.Namespace, beat) -> None:
             time.sleep(CAPACITY_POLL)
 
 
+def _create_any(vm: Vm, names: list[str]) -> None:
+    """並べた順に借りてみる。空きのないGPUは飛ばし、どれも無ければ最後の理由を投げる。"""
+    for i, gpu in enumerate(names):
+        try:
+            vm.create(gpu)
+        except NoCapacity:
+            if i == len(names) - 1:
+                raise
+            vm.report(f"{gpu}は空きなし。{names[i + 1]}を試す")
+            continue
+        if len(names) > 1:
+            vm.report(f"借りた: {gpu}")
+        return
+
+
 def _attempt(vm: Vm, job: Job, args: argparse.Namespace, beat) -> int:
     """VMを1台借りて、ジョブの終わりまで面倒を見る。ジョブの終了コードを返す。"""
     if not vm.exists():
         vm.report(vm.usage())
-        vm.report(f"VMを借りる: {args.gpu}")
+        vm.report(f"VMを借りる: {'か'.join(args.gpu)}")
         _rent(vm, args, beat)
     keep = args.keep
     try:

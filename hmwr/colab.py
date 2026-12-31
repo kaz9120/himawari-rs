@@ -36,6 +36,8 @@ UPLOADS = 8
 RETRIES = 5
 PSV_BYTES = 40
 # 接続用のトークンがエラー文のURLに載る。ログへ残さない
+# 名前のない（`colab` が控えていない）VMの行
+STRAY_RE = re.compile(r"^\[\?\] (\S+) \| Hardware: (\S+)", re.M)
 TOKEN_RE = re.compile(r"((?:token|authuser|state|code)=)[^&\s\"']+")
 
 
@@ -53,14 +55,18 @@ class Lost(proc.Fail):
 
 @dataclass(frozen=True)
 class Item:
-    """手元とVMで同じ相対パスに置くファイル。limitは先頭から送るバイト数。"""
+    """手元とVMで同じ相対パスに置くファイル。
+
+    offsetから最大limitバイトだけを送る。VMでも同じ位置に置き、前は穴のままにする。
+    """
 
     path: Path
     limit: int | None = None
+    offset: int = 0
 
     @property
     def size(self) -> int:
-        n = self.path.stat().st_size
+        n = max(self.path.stat().st_size - self.offset, 0)
         return n if self.limit is None else min(n, self.limit)
 
 
@@ -101,13 +107,35 @@ class Vm:
         r = subprocess.run([*CLI, *args], input=stdin if stdin is not None else b"", capture_output=True, check=False)
         return r.returncode, r.stdout, scrub(r.stderr.decode("utf-8", "replace"))
 
-    def exists(self) -> bool:
+    def sessions(self) -> str:
         code, out, err = self.cli("sessions")
         if code != 0:
             raise Unreachable(f"Colabへつながらない。`{' '.join(CLI)} usage` でログインを確かめる\n{err.strip()}")
-        return f"[{self.session}]" in out.decode("utf-8", "replace") + err
+        return out.decode("utf-8", "replace") + err
+
+    def exists(self) -> bool:
+        return f"[{self.session}]" in self.sessions()
+
+    def _strays(self, gpu: str) -> set[str]:
+        return {end for end, hardware in STRAY_RE.findall(self.sessions()) if hardware.upper() == gpu.upper()}
 
     def create(self, gpu: str) -> None:
+        """VMを1台借りる。断られたのに裏で立ち上がったVMは止める。
+
+        確保に30秒以上かかると、Colabは503を返したあとでVMを立ち上げることがある
+        （google-colab-cli の #398）。残すとCUが減り続け、次の確保も断られる。
+        元からあった名前のないVMは、ブラウザで開いたノートブックかもしれないので触らない。
+        """
+        before = self._strays(gpu)
+        try:
+            self._create(gpu)
+        except proc.Fail:
+            for end in self._strays(gpu) - before:
+                self.report(f"断られたあとに立ち上がったVMを止める: {end}")
+                self.cli("stop", "-s", end)
+            raise
+
+    def _create(self, gpu: str) -> None:
         code, out, err = self.cli("new", "-s", self.session, *(["--gpu", gpu] if gpu != "cpu" else []))
         if code != 0 or not self.exists():
             detail = (scrub(out.decode("utf-8", "replace")) + err).strip()
@@ -162,11 +190,11 @@ class Vm:
         """分割して並列に送り、VMでつないで照合する。届いている分は送り直さない。"""
         dest = dest or remote(item.path)
         size = item.size
-        digest = _sha256(item.path, size)
+        digest = _sha256(item.path, size, item.offset)
         q = shlex.quote
         mark = f"{dest}.sha256"
         have = self.sh(f"[ -f {q(dest)} ] && cat {q(mark)} 2>/dev/null || true").decode().strip()
-        if have == digest:
+        if have == f"{digest} {item.offset}":
             self.report(f"送信済み: {paths.rel(item.path)}")
             return
         parts = f"{ROOT}/up/{digest[:16]}"
@@ -178,7 +206,7 @@ class Vm:
         self.report(f"送信: {paths.rel(item.path)}（{size / 1e9:.2f}GB、{len(todo)}/{count}個）")
         started = time.time()
         with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(UPLOADS) as pool:
-            jobs = [pool.submit(self._upload, item.path, int(n), want[n], Path(tmp) / n, f"{parts}/{n}") for n in todo]
+            jobs = [pool.submit(self._upload, item, int(n), want[n], Path(tmp) / n, f"{parts}/{n}") for n in todo]
             for i, f in enumerate(concurrent.futures.as_completed(jobs), 1):
                 try:
                     f.result()
@@ -191,15 +219,15 @@ class Vm:
         tmp_dest = f"{dest}.up"
         # つないだ分から消し、ディスクを2倍使わない
         self.sh(
-            f"mkdir -p {q(str(Path(dest).parent))}; : > {q(tmp_dest)}; cd {parts}; "
+            f"mkdir -p {q(str(Path(dest).parent))}; rm -f {q(tmp_dest)}; truncate -s {item.offset} {q(tmp_dest)}; cd {parts}; "
             f"for f in $(ls | sort); do cat $f >> {q(tmp_dest)}; rm $f; done; "
-            f"echo '{digest}  {tmp_dest}' | sha256sum -c --quiet; "
-            f"mv {q(tmp_dest)} {q(dest)}; echo {digest} > {q(mark)}"
+            f"[ \"$(tail -c +{item.offset + 1} {q(tmp_dest)} | sha256sum | cut -d' ' -f1)\" = {digest} ]; "
+            f"mv {q(tmp_dest)} {q(dest)}; echo '{digest} {item.offset}' > {q(mark)}"
         )
 
-    def _upload(self, src: Path, index: int, length: int, tmp: Path, dest: str) -> None:
-        with open(src, "rb") as fh:
-            fh.seek(index * CHUNK)
+    def _upload(self, item: Item, index: int, length: int, tmp: Path, dest: str) -> None:
+        with open(item.path, "rb") as fh:
+            fh.seek(item.offset + index * CHUNK)
             tmp.write_bytes(fh.read(length))
         err = ""
         for attempt in range(RETRIES):
@@ -209,7 +237,7 @@ class Vm:
             if code == 0:
                 tmp.unlink()
                 return
-        raise proc.Fail(f"送れない: {paths.rel(src)} の{index}番\n{err.strip()[-500:]}")
+        raise proc.Fail(f"送れない: {paths.rel(item.path)} の{index}番\n{err.strip()[-500:]}")
 
     def listing(self, files: list[Path]) -> dict[Path, tuple[int, str]]:
         """VMにあるファイルの大きさと更新時刻。"""
@@ -251,10 +279,11 @@ class Vm:
         return self.sh(f"sha256sum {shlex.quote(remote(path))}").decode().split()[0]
 
 
-def _sha256(path: Path, size: int) -> str:
+def _sha256(path: Path, size: int, offset: int = 0) -> str:
     h = hashlib.sha256()
     left = size
     with open(path, "rb") as fh:
+        fh.seek(offset)
         while left > 0 and (chunk := fh.read(min(1 << 24, left))):
             h.update(chunk)
             left -= len(chunk)

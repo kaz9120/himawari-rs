@@ -50,17 +50,18 @@ def relabel(
     *,
     scale: float = DEFAULT_SCALE,
     batch: int = 4096,
+    start: int = 0,
     limit: int | None = None,
     resume: bool = False,
     report: Callable[[str], None] = print,
     progress: Callable[[int], None] | None = None,
 ) -> dict:
-    """srcのscoreを付け直してdstへ書く。元と新しいscoreの相関と規模を返す。
+    """srcのstart件目からlimit件のscoreを付け直してdstへ書く。元と新しいscoreの相関と規模を返す。
 
     progressを渡すと、バッチごとに処理済みの件数で呼ぶ（状態ファイル用）。
     resumeなら、dstに書けている分を残して続きから書く。相関には残した分も数える。
     """
-    total = src.stat().st_size // PSV_BYTES
+    total = max(src.stat().st_size // PSV_BYTES - start, 0)
     if limit is not None:
         total = min(total, limit)
     started = time.time()
@@ -75,6 +76,7 @@ def relabel(
     if kept:
         report(f"再開: {kept:,}/{total:,} から")
     with open(src, "rb") as fin, open(dst, "r+b" if kept else "w+b") as fout:
+        fin.seek(start * PSV_BYTES)
         while done < total:
             reuse = done < kept
             want = min(batch, (kept if reuse else total) - done)

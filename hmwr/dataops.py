@@ -330,8 +330,8 @@ def add_parsers(ss: argparse._SubParsersAction) -> None:
         "<名前>.psv.scores-before.i16 へ控え、進み具合を <名前>.psv.relabel.json に記録して"
         "途中から続けられる。大きなpsvで空きが無いときに使う",
     )
-    t.add_argument("--start", type=int, default=0, metavar="N", help="--in-place の範囲の先頭（既定 0）")
-    t.add_argument("--count", type=int, metavar="N", help="--in-place の範囲の件数（既定は末尾まで）")
+    t.add_argument("--start", type=int, default=0, metavar="N", help="処理する範囲の先頭（既定 0）")
+    t.add_argument("--count", type=int, metavar="N", help="処理する範囲の件数（既定は末尾まで）")
     t.add_argument("--force", action="store_true", help="出力が既にあっても作り直す")
     t.set_defaults(func=relabel)
 
@@ -708,6 +708,15 @@ def _model_text(args: argparse.Namespace) -> str:
     return f" --model {relabel_model(args)}" + ("" if args.precision == "fp32" else f" --precision {args.precision}")
 
 
+def relabel_range(args: argparse.Namespace) -> tuple[int, int | None]:
+    """付け直す範囲の (先頭, 件数)。件数がNoneなら末尾まで。"""
+    if args.limit is not None and (args.start or args.count is not None):
+        raise proc.Fail("--limit は --start・--count と同時に渡せない", proc.USAGE)
+    if args.start < 0 or (args.count is not None and args.count <= 0):
+        raise proc.Fail(f"範囲が外れている: --start {args.start} --count {args.count}", proc.USAGE)
+    return args.start, args.limit if args.count is None else args.count
+
+
 def relabel_in_place(args: argparse.Namespace) -> int:
     """出力名のpsvをその場で書き換える。進み具合は relabel.json が持つ。"""
     from .tools import dl_relabel
@@ -768,17 +777,22 @@ def relabel(args: argparse.Namespace) -> int:
     if args.in_place:
         return relabel_in_place(args)
     source = _single_input(args)
+    start, count = relabel_range(args)
     model = _model_text(args)
     record = [
         f"relabel --labeler {args.labeler}{model} --scale {args.scale:g}"
         f" --in {paths.rel(source)}"
         + (f" --limit {args.limit}" if args.limit is not None else "")
+        + (f" --start {start}" if start else "")
+        + (f" --count {count}" if args.count is not None else "")
     ]
     log = paths.log("relabel", args.name)
     labeler = None
 
     def prepare() -> None:
         nonlocal labeler
+        if start and source.stat().st_size <= start * dl_relabel.PSV_BYTES:
+            raise proc.Fail(f"範囲が入力の外にある: {paths.rel(source)} に {start:,}件目はない")
         labeler = make_labeler(args)
 
     def body(part: Path) -> dict:
@@ -797,14 +811,14 @@ def relabel(args: argparse.Namespace) -> int:
             print(f"デバイス: {device}")
         with _logged(log) as report:
             report(f"開始: {record[0]}")
-            total = source.stat().st_size // dl_relabel.PSV_BYTES
+            total = max(source.stat().st_size // dl_relabel.PSV_BYTES - start, 0)
             beat = heartbeat.Heartbeat(
-                "relabel", args.name, total=min(total, args.limit) if args.limit else total, unit="局面",
+                "relabel", args.name, total=min(total, count) if count else total, unit="局面",
                 log=log, detail={"labeler": args.labeler, "scale": args.scale, "device": device},
             )
             try:
                 stats = dl_relabel.relabel(
-                    source, part, labeler, scale=args.scale, batch=args.batch, limit=args.limit,
+                    source, part, labeler, scale=args.scale, batch=args.batch, start=start, limit=count,
                     resume=resume, report=report, progress=beat.update,
                 )
             except BaseException as e:
