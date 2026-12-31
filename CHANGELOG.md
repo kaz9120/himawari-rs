@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.13](https://github.com/kaz9120/himawari-rs/compare/v0.62.12...v0.62.13) (2026-12-31)
+
+
+### その他の変更
+
+* Linuxで置換表と評価関数の重みを大きいメモリページに載せる ([#1138](https://github.com/kaz9120/himawari-rs/issues/1138)) ([9fe3027](https://github.com/kaz9120/himawari-rs/commit/9fe30279f9382c6af1342b04e19572342278fab6))
+
 ## [0.62.12](https://github.com/kaz9120/himawari-rs/compare/v0.62.11...v0.62.12) (2026-12-31)
 
 
