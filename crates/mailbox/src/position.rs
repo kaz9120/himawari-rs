@@ -1734,7 +1734,7 @@ mod tests {
     fn table_lookup_matches_scalar_for_every_index() {
         let tbl: [u8; 16] = std::array::from_fn(|i| (i * 17 + 1) as u8);
         for start in 0..=255u8 {
-            let idx: [u8; 16] = std::array::from_fn(|i| start.wrapping_add(i as u8 * 37));
+            let idx: [u8; 16] = std::array::from_fn(|i| start.wrapping_add((i * 37) as u8));
             let want = idx.map(|i| tbl.get(usize::from(i)).copied().unwrap_or(0));
             assert_eq!(
                 table_lookup(tbl.into(), idx.into()).to_array(),
