@@ -21,8 +21,8 @@ pub(super) const NMP_VERIFY_MIN_DEPTH: u32 = 16;
 /// `m*depth - (2686*improving + 362*opponentWorsening)*m/1024 + |correction値|/180600`
 /// になる。これを評価から引いてもβを超えるなら刈る。返り値は `(2β+eval)/3`。
 /// 評価値は歩=90スケールで一致するため絶対値のまま使う。
-/// correction historyの分母131072は参照実装と同じなので、除数180600も
-/// 換算せずに使える
+/// 除数180600は分母で割る前の補正値に掛かるので、補正の強さ（`CORR_DIVISOR`）を
+/// 変えても参照実装のまま使える
 pub(super) const RFP_MAX_DEPTH: u32 = 15;
 pub(super) const RFP_CORR_DIVISOR: i32 = 180600;
 /// 親ノードfutilityの上限深さとマージン（
@@ -59,7 +59,7 @@ pub(super) const SINGULAR_MIN_DEPTH: u32 = 6;
 pub(super) const SINGULAR_MARGIN: Value = 60;
 pub(super) const SINGULAR_MARGIN_TTPV: Value = 66;
 pub(super) const SINGULAR_MARGIN_DIV: Value = 55;
-/// correction historyの合成重み。分母は131072。
+/// correction historyの合成重み。参照実装の分母は131072である。
 /// 出典はやねうら王の `correction_value()`（yaneuraou-search.cpp:737）。
 /// 6要素（歩・小駒・先手非歩・後手非歩・2手前と4手前のcontinuation）を
 /// この重みで合成する
@@ -67,7 +67,9 @@ pub(super) const CORR_W_PAWN: i32 = 12153;
 pub(super) const CORR_W_MINOR: i32 = 8620;
 pub(super) const CORR_W_NON_PAWN: i32 = 12355;
 pub(super) const CORR_W_CONT: i32 = 7982;
-pub(super) const CORR_DIVISOR: i32 = 131072;
+/// 参照実装の1.5倍の強さで補正する。本エンジンの探索の値と静的評価の差は、
+/// 参照の分母では補正し切れず、同じ向きに4割ほど残っていた
+pub(super) const CORR_DIVISOR: i32 = 87000;
 /// 1手前の指し手がないときのcontinuation項の代替値
 /// （yaneuraou-search.cpp:735）。
 pub(super) const CORR_CONT_DEFAULT: i32 = 8;
