@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.10](https://github.com/kaz9120/himawari-rs/compare/v0.62.9...v0.62.10) (2026-12-31)
+
+
+### その他の変更
+
+* 教師の付け直しを範囲に分け、空いているGPUで走らせられるようにする ([#1121](https://github.com/kaz9120/himawari-rs/issues/1121)) ([31eac1c](https://github.com/kaz9120/himawari-rs/commit/31eac1cbd13b4b4f4da57712c324098bc264500d))
+
 ## [0.62.9](https://github.com/kaz9120/himawari-rs/compare/v0.62.8...v0.62.9) (2026-12-30)
 
 
