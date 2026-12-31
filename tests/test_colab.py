@@ -100,7 +100,7 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(colab, "CHUNK", 100)
     monkeypatch.setattr(colab, "PULL_CHUNK", 64)
     monkeypatch.setattr(colab.Vm, "cli", lambda self, *a, stdin=None: f(self, *a, stdin=stdin))
-    monkeypatch.setattr(colab, "bootstrap", lambda vm: (root / "himawari-rs").mkdir(exist_ok=True))
+    monkeypatch.setattr(colab, "bootstrap", lambda vm, packages="": (root / "himawari-rs").mkdir(exist_ok=True))
     monkeypatch.setattr(cmd, "POLL", 0.05)
     monkeypatch.setattr(cmd, "CAPACITY_POLL", 0.01)
     monkeypatch.setattr(proc, "git", lambda *a: "")
@@ -153,17 +153,20 @@ def fake_job(monkeypatch, script: str):
     monkeypatch.setattr(colab, "command_line", lambda argv: script)
 
 
-def test_run_sends_runs_collects_and_stops(fake, model, monkeypatch):
+def test_run_sends_runs_collects_and_stops(fake, model, monkeypatch, capsys):
     put(paths.TRAIN / "s.psv", os.urandom(400))
     out = paths.TRAIN / "o.psv"
     far = colab.remote(out)
-    fake_job(monkeypatch, f"sh -c 'cp {colab.remote(paths.TRAIN / 's.psv')} {far}; echo done > {far}.done'")
+    fake_job(monkeypatch, f"sh -c 'cp {colab.remote(paths.TRAIN / 's.psv')} {far}; echo done > {far}.done; echo 相関 0.9; echo 完成'")
     # 前のVMから引き取った書きかけがあれば、その続きから足す
     put(paths.TRAIN / "o.psv.part", (paths.TRAIN / "s.psv").read_bytes()[:80])
     assert cmd.run(run_args("data", "relabel", "o", "--in", "s", "--model", model)) == proc.OK
     assert out.read_bytes() == (paths.TRAIN / "s.psv").read_bytes()
     assert not (paths.TRAIN / "o.psv.part").exists()
     assert fake.alive == set()
+    # 最後の1行だけでなく、その前に出る集計も残る
+    shown = capsys.readouterr().out
+    assert "相関 0.9" in shown and "完成" in shown
 
 
 def test_failed_job_reports_and_stops(fake, model, monkeypatch):

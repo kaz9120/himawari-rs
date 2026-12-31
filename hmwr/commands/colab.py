@@ -26,6 +26,8 @@ CAPACITY_POLL = 300
 REFUSALS = 3
 # 手元がスリープや圏外のあいだも、ジョブはVMで走り続ける。つながるまで待つ上限
 OFFLINE_LIMIT = 6 * 3600
+# 終わったジョブのログから写す行数。付け直しの速さと元のscoreとの相関が、最後の行の前に出る
+SUMMARY = 3
 
 
 def gpus(text: str) -> list[str]:
@@ -116,7 +118,7 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
     start, count = dataops.relabel_range(args)
     part = dataops._part(out)
     cond = dataops.part_record(part)
-    argv = _with_default(_with_default(inner, "--device", "cuda"), "--precision", "fp16")
+    argv = _with_default(_with_default(inner, "--precision", "fp16"), "--device", "tensorrt")
     return Job(
         name=args.name,
         argv=argv,
@@ -127,6 +129,7 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
         state=[cond],
         partial={part: out},
         outputs=[out, out.with_name(out.name + ".done")],
+        packages="requirements-relabel.txt",
     )
 
 
@@ -263,7 +266,7 @@ def _attempt(vm: Vm, job: Job, args: argparse.Namespace, beat) -> int:
             vm.report("走っているジョブにつなぎ直した")
         elif not (mine and code == 0):
             beat.update(detail={"stage": "準備"}, force=True)
-            colab.bootstrap(vm)
+            colab.bootstrap(vm, job.packages)
             for item in job.inputs:
                 vm.push(item)
             # 残したVMには手元より新しい途中経過がある。無いものだけを送る
@@ -300,6 +303,10 @@ def _follow(vm: Vm, job: Job, args: argparse.Namespace, beat) -> int:
             _, code, tail = colab.current(vm)
             lines = [x for x in tail.replace("\r", "\n").splitlines() if x.strip()]
             if lines and lines[-1] != last:
+                # 終わりの1行だけでは、直前に出る集計が消える
+                for line in lines[-SUMMARY:-1] if code == 0 else []:
+                    if line != last:
+                        vm.report(line)
                 last = lines[-1]
                 vm.report(last)
                 beat.update(detail={"last": last})
