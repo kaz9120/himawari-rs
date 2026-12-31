@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.12](https://github.com/kaz9120/himawari-rs/compare/v0.62.11...v0.62.12) (2026-12-31)
+
+
+### その他の変更
+
+* 教師の付け直しをTensorRTで速くする ([#1133](https://github.com/kaz9120/himawari-rs/issues/1133)) ([fff0582](https://github.com/kaz9120/himawari-rs/commit/fff058295247dafae60507c0495a5c6b4a42661a))
+
 ## [0.62.11](https://github.com/kaz9120/himawari-rs/compare/v0.62.10...v0.62.11) (2026-12-31)
 
 
