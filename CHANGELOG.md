@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.62.11](https://github.com/kaz9120/himawari-rs/compare/v0.62.10...v0.62.11) (2026-12-31)
+
+
+### その他の変更
+
+* x86で1要素ずつになっていた利きの表引きを専用命令に戻す ([#1122](https://github.com/kaz9120/himawari-rs/issues/1122)) ([5e6e8a5](https://github.com/kaz9120/himawari-rs/commit/5e6e8a529910feba151d2c630dd78ea9dfdc62c3))
+
 ## [0.62.10](https://github.com/kaz9120/himawari-rs/compare/v0.62.9...v0.62.10) (2026-12-31)
 
 
