@@ -493,9 +493,13 @@ impl Worker {
     /// root_moves[pv_idx..]を探索する（上位の確定済みラインは除外）。
     /// 戻り値はfail-softのスコア。各root手のスコアとPVは `root_moves` へ
     /// 直接書く（S:4113-4165）。呼び出し側は探索のあとで並べ替えて先頭を読む
+    ///
+    /// 参照実装はrootも `search()` で読む。手の並べ替え、LMR、historyの更新、
+    /// 置換表への書き込みは、ここでも `search` と同じ形で行う。LMRは手数で
+    /// 削る量を決めるので、historyによる並べ替えと組でなければ意味を持たない
     pub(super) fn search_root(
         &mut self,
-        depth: u32,
+        mut depth: u32,
         mut alpha: Value,
         beta: Value,
         pv_idx: usize,
@@ -504,7 +508,6 @@ impl Worker {
         // リダクションの窓幅項の基準（yaneuraou-search.cpp:1708）
         self.root_delta = beta - alpha;
         let mut best = -VALUE_INFINITE;
-        let moves: Vec<Move> = self.root_moves[pv_idx..].iter().map(|rm| rm.mv).collect();
         // 子が読むcontinuation historyの面の選択に要る
         let in_check = self.pos.in_check();
         self.stack[STACK_OFFSET].in_check = in_check;
@@ -512,7 +515,10 @@ impl Worker {
         // （yaneuraou-search.cpp:2623, 3126-3133）。参照実装はrootも同じ
         // search()なので、置換表ヒットと静的評価がrootでも埋まっている
         let key = self.pos.key();
-        self.stack[STACK_OFFSET].tt_hit = self.shared.tt.probe(key).is_some();
+        let mut tt = self.probe_tt(key, 0, true, Move::NONE);
+        // rootのTT手は、このラインの前回の最善手とする
+        tt.mv = self.root_moves[pv_idx].mv;
+        self.stack[STACK_OFFSET].tt_hit = tt.hit.is_some();
         // rootは常にPVノードなのでttPvはtrue（yaneuraou-search.cpp:2657）
         self.stack[STACK_OFFSET].tt_pv = true;
         self.stack[STACK_OFFSET + 2].cutoff_cnt = 0;
@@ -522,15 +528,50 @@ impl Worker {
         // continuation historyの面（1手前から6手前まで）。rootでも
         // statScoreの計算に要る
         let cont = self.cont_bases(0);
-        self.stack[STACK_OFFSET].static_eval = if in_check {
-            VALUE_NONE
+        let corr_value = self.correction_value(0);
+        let (raw_eval, static_eval) = if in_check {
+            (VALUE_NONE, VALUE_NONE)
         } else {
             let raw = self.eval_cached(key);
-            self.to_corrected(raw, 0)
+            (raw, self.to_corrected_with(raw, corr_value))
         };
-        for (j, &m) in moves.iter().enumerate() {
-            let i = pv_idx + j;
-            self.stack[STACK_OFFSET].move_count = (j + 1) as u32;
+        self.stack[STACK_OFFSET].static_eval = static_eval;
+        let node = NodeInfo {
+            ply: 0,
+            cut_node: false,
+            all_node: false,
+            in_check,
+            follow_pv: true,
+            excluded: Move::NONE,
+            key,
+            raw_eval,
+            static_eval,
+            eval: static_eval,
+            corr_value,
+            prior_reduction: 0,
+            prior_capture: Piece::EMPTY,
+            // rootの1手前は探索の外なので、1手前の手への加点と減点はしない
+            prev_sq: None,
+            tt,
+            tt_capture: !tt.mv.is_drop() && !self.pos.piece_on(tt.mv.to()).is_empty(),
+        };
+        let mut best_move = Move::NONE;
+        let mut best_move_is_capture = false;
+        let mut quiets_searched: Vec<Move> = Vec::new();
+        let mut captures_searched: Vec<Move> = Vec::new();
+        let mut picker = MovePicker::new(&self.pos, tt.mv, depth as i32, 0, MoveBuf::default());
+        let mut count = 0u32;
+        while let Some(m) = picker.next(&self.pos, &self.hist, &cont) {
+            // 非合法手と、上位のラインで確定した手はここで落ちる
+            let Some(i) = self.root_moves[pv_idx..]
+                .iter()
+                .position(|rm| rm.mv == m)
+                .map(|j| pv_idx + j)
+            else {
+                continue;
+            };
+            count += 1;
+            self.stack[STACK_OFFSET].move_count = count;
             // 長考中だけ「今読んでいる手」を出す。短い探索で
             // 出すとinfo行が溢れる
             if self.tm.elapsed().as_millis() as u64 >= CURRMOVE_MIN_MS {
@@ -539,24 +580,59 @@ impl Worker {
             let capture = !m.is_drop() && !self.pos.piece_on(m.to()).is_empty();
             // 1手目のノードがhistoryの更新量で読む
             // （yaneuraou-search.cpp:3924-3932）
-            self.stack[STACK_OFFSET].stat_score = self.stat_score(m, &cont);
+            // その値はreduction_amountがStackへ控える。1013はttPvノードの項で、
+            // rootは常にttPvである
+            let r = self.reduction(false, depth, count, beta - alpha) + 1013;
+            let r = self.reduction_amount::<true>(&node, m, &cont, r, alpha, depth, count);
             self.set_current_move(0, m, capture);
             let nodes_before = self.nodes;
             self.make_move(m);
             let mut child_pv = Vec::new();
             // rootはcut_node = false。PVの第1手と再探索はfalse、
             // 第2手以降のnull windowは反転してtrueになる
-            let value = if j == 0 {
-                -self.search::<true>(-beta, -alpha, depth - 1, 1, m, &mut child_pv, false)
-            } else {
-                let v =
-                    -self.search::<false>(-alpha - 1, -alpha, depth - 1, 1, m, &mut child_pv, true);
-                if v > alpha && !self.stopped() {
-                    -self.search::<true>(-beta, -alpha, depth - 1, 1, m, &mut child_pv, false)
+            let mut new_depth = depth as i32 - 1;
+            let mut value = -VALUE_INFINITE;
+            if count > 1 {
+                // LMR（yaneuraou-search.cpp:3954-4010）。`search` と同じ式で削る。
+                // 深さ1では削らずに読む
+                let d = if depth >= 2 {
+                    (new_depth - r / 1024).min(new_depth + 2).max(1) + 1
                 } else {
-                    v
+                    new_depth
+                };
+                self.stack[STACK_OFFSET].reduction = new_depth - d;
+                value =
+                    -self.search::<false>(-alpha - 1, -alpha, d as u32, 1, m, &mut child_pv, true);
+                self.stack[STACK_OFFSET].reduction = 0;
+                if depth >= 2 && value > alpha {
+                    let do_deeper = d < new_depth && value > best + 48;
+                    let do_shallower = value < best + 9;
+                    new_depth += i32::from(do_deeper) - i32::from(do_shallower);
+                    if new_depth > d && !self.stopped() {
+                        value = -self.search::<false>(
+                            -alpha - 1,
+                            -alpha,
+                            new_depth as u32,
+                            1,
+                            m,
+                            &mut child_pv,
+                            true,
+                        );
+                    }
+                    self.update_continuation_histories(0, m.piece_after(), m.to(), 1426);
                 }
-            };
+            }
+            if (count == 1 || value > alpha) && !self.stopped() {
+                value = -self.search::<true>(
+                    -beta,
+                    -alpha,
+                    new_depth.max(0) as u32,
+                    1,
+                    m,
+                    &mut child_pv,
+                    false,
+                );
+            }
             self.unmake_move(m);
             // 打ち切られた分もこの手の探索コストなので先に計上
             self.root_moves[i].effort += self.nodes - nodes_before;
@@ -582,7 +658,7 @@ impl Worker {
             // root手のスコアとPVを書く（S:4113-4165）。実の値を持つのは
             // 1手目とalphaを更新した手だけで、残りは -VALUE_INFINITE にする。
             // この形なら途中で打ち切っても並べ替えが前の深さの結論を壊さない
-            if j == 0 || value > alpha {
+            if count == 1 || value > alpha {
                 self.root_moves[i].score = value;
                 let line = &mut self.root_moves[i].pv;
                 line.clear();
@@ -591,7 +667,7 @@ impl Worker {
                 // 最善手が入れ替わった回数を数える
                 // （yaneuraou-search.cpp:4157-4160）。1手目での確定は
                 // 入れ替わりではない。MultiPVでは1本目だけを数える
-                if j > 0 && pv_idx == 0 {
+                if count > 1 && pv_idx == 0 {
                     self.shared
                         .best_move_changes
                         .fetch_add(1, Ordering::Relaxed);
@@ -602,15 +678,43 @@ impl Worker {
             if value > best {
                 best = value;
                 if value > alpha {
+                    best_move = m;
+                    best_move_is_capture = capture;
                     if value >= beta {
                         // 参照実装はrootも同じ経路を通る
                         // （yaneuraou-search.cpp:4214）
                         self.stack[STACK_OFFSET].cutoff_cnt += 1;
                         break;
                     }
+                    // alphaを更新できたので、残りの手を浅く読む（`search` と同じ）
+                    if depth > 2 && depth < 14 && value.abs() < VALUE_MATE_IN_MAX_PLY {
+                        depth -= 2;
+                    }
                     alpha = value;
                 }
             }
+            if m != best_move && count <= SEARCHED_LIST_CAPACITY {
+                if capture {
+                    captures_searched.push(m);
+                } else {
+                    quiets_searched.push(m);
+                }
+            }
+        }
+        // 2本目以降のラインは一部の手しか調べていないので、
+        // この局面の結論として残さない
+        if pv_idx == 0 {
+            self.finalize_node::<true>(
+                &node,
+                depth,
+                alpha,
+                beta,
+                best,
+                best_move,
+                best_move_is_capture,
+                &quiets_searched,
+                &captures_searched,
+            );
         }
         best
     }

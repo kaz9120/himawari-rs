@@ -813,12 +813,6 @@ impl Worker {
         (raw + cv / CORR_DIVISOR).clamp(VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1)
     }
 
-    /// correction historyの補正込みの静的評価。
-    #[inline]
-    fn to_corrected(&self, raw: Value, ply: usize) -> Value {
-        self.to_corrected_with(raw, self.correction_value(ply))
-    }
-
     /// 探索を打ち切ってよい終端か。千日手・優等局面・
     /// 最大手数の到達・入玉宣言勝ちの4つを、この順に調べる。成立したら
     /// その評価値を返す。
@@ -936,6 +930,12 @@ mod tests {
 
     /// eval hashあり/なしで探索した (総ノード数, 最善手) を返す。
     fn search_nodes_best(sfen: &str, depth: u32, eval_hash: bool) -> (u64, Move) {
+        let (worker, best) = search_worker(sfen, depth, eval_hash);
+        (worker.nodes, best)
+    }
+
+    /// 探索を終えたWorkerと最善手を返す。
+    fn search_worker(sfen: &str, depth: u32, eval_hash: bool) -> (Worker, Move) {
         let pos = Position::from_sfen(sfen).unwrap();
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -959,7 +959,29 @@ mod tests {
         };
         let mut worker = Worker::standalone(pos, shared, limits, Evaluator::material());
         let result = worker.iterate(&mut |_| {});
-        (worker.nodes, result.best)
+        (worker, result.best)
+    }
+
+    /// rootの手はMovePickerから取り出す。生成の形が合わずに落ちる手があると、
+    /// その手を永久に読まない。深さ1は窓が全開なので、全部の手を1度は読む
+    #[test]
+    fn root_visits_every_legal_move() {
+        for sfen in [
+            himawari_core::SFEN_STARTPOS,
+            "1n1gk2nl/1r4g2/1sppppspp/L5p2/1p5P1/2P6/1PSPPPPSP/7R1/1N1GKG1NL w BLPbp 24",
+            "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w GR5pnsg 1",
+            "4k4/9/9/9/9/9/9/4r4/4K4 b G2SP 1",
+        ] {
+            let (worker, _) = search_worker(sfen, 1, true);
+            assert!(!worker.root_moves.is_empty());
+            for rm in &worker.root_moves {
+                assert!(
+                    rm.effort > 0,
+                    "読んでいない手がある: {sfen} {}",
+                    rm.mv.to_usi()
+                );
+            }
+        }
     }
 
     /// 機能検証: eval hashは探索を変えないはずである。
