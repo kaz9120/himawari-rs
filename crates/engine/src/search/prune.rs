@@ -397,10 +397,11 @@ impl Worker {
 
         // 子ノードのfutility（RFP。yaneuraou-search.cpp:3217-3227）。
         // 残り深さで評価が動きうる幅を見積り、それを引いてもβを超えるなら
-        // 刈る。TTにヒットしていないノードは見積りを狭める
+        // 刈る。TTにヒットしていないノードは見積りを狭める。深さに対する
+        // 伸びは途中から緩める（`rfp_depth_margin`）
         let futility_mult =
             RFP_MULT() - RFP_NO_TT_HIT() * i32::from(!self.stack[ply + STACK_OFFSET].tt_hit);
-        let futility_margin = futility_mult * *depth as i32
+        let futility_margin = rfp_depth_margin(futility_mult, *depth)
             - (RFP_IMPROVING() * i32::from(*improving)
                 + RFP_OPP_WORSENING() * i32::from(opponent_worsening))
                 * futility_mult

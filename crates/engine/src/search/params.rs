@@ -25,6 +25,12 @@ pub(super) const NMP_VERIFY_MIN_DEPTH: u32 = 16;
 /// 換算せずに使える
 pub(super) const RFP_MAX_DEPTH: u32 = 15;
 pub(super) const RFP_CORR_DIVISOR: i32 = 180600;
+/// RFPのマージンの伸びを緩め始める深さと、そこから先の傾きの除数。
+/// 参照実装は `m*depth` と深さに比例させるが、本エンジンで枝刈りの境目を
+/// 測ると、βを下回る率は深さ1の18%から深さ9〜10の0.2%まで下がっていた。
+/// 深い側だけ慎重すぎるので、深さ4から先は1手あたり `m/4` しか積まない
+pub(super) const RFP_KNEE_DEPTH: u32 = 4;
+pub(super) const RFP_DEEP_DIVISOR: i32 = 4;
 /// 親ノードfutilityの上限深さとマージン（
 /// yaneuraou-search.cpp:3665-3676）。尺度はdepthではなく履歴で補正した
 /// lmrDepthである。マージンは
@@ -107,6 +113,13 @@ pub(super) const ASPIRATION_THREAD_SPREAD: usize = 8;
 /// historyのbonus・malusを配る対象として覚えておく手数の上限
 /// （yaneuraou-search.cpp:702のSEARCHEDLIST_CAPACITY）。
 pub(super) const SEARCHED_LIST_CAPACITY: u32 = 32;
+
+/// RFPのマージンのうち、残り深さで決まる分。`mult` は1手あたりの幅。
+pub(super) fn rfp_depth_margin(mult: i32, depth: u32) -> i32 {
+    let shallow = depth.min(RFP_KNEE_DEPTH) as i32;
+    let deep = depth.saturating_sub(RFP_KNEE_DEPTH) as i32;
+    mult * shallow + mult * deep / RFP_DEEP_DIVISOR
+}
 
 /// この手数に達したら静かな手の生成をやめる。
 /// 出典はやねうら王の `(3 + depth * depth) / (2 - improving)`
