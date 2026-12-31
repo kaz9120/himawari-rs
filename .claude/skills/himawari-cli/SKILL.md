@@ -327,7 +327,8 @@ ColabのVMで走る。
 ```
 hmwr colab run net train <名前> --data <名前> --rank <名前>
 hmwr colab run data relabel <名前> --in <名前> --scale 430
-hmwr colab run --gpu <GPU> net train …   GPUを選ぶ（既定 L4）
+hmwr colab run --gpu <GPU> net train …   GPUを選ぶ（既定 L4）。L4,T4 と並べると、空いている最初のものを借りる
+hmwr colab run data relabel <名前> --in <名前> --start <N> --count <M>   範囲だけを送って付け直す
 hmwr colab show [<名前>]                 借りているVM、CUの残高、ジョブのログの末尾
 hmwr colab down <名前>                   VMを止める。引き取っていない成果物は消える
 ```
@@ -343,7 +344,11 @@ Colabには自分で作ったVMを保存する機能がない。環境は `scrip
 `requirements.in` を直し、`requirements.txt` を作り直す。
 
 同時に借りられるVMは1台である（2026-12-30の実測）。先のVMが動いている間、GPUに空きがない間、
-通信が切れている間は、`--wait-gpu` の分だけ待つ。
+通信が切れている間は、`--wait-gpu` の分だけ待つ。L4は空くまで20分〜16時間かかり、T4はすぐ借りられた
+（2026-12-29〜31の実測）。急ぐときや長い仕事は `--gpu L4,T4` にする。
+
+億単位の付け直しは `--start` と `--count` で5,000万局面ほどに分け、1件ずつ積む。VMは6時間ほどで
+消えることがあり、分けておくと送り直しが2GBで済む。出力は、範囲の順につなぐと全体を付け直したものと同じになる。
 
 途中経過は30分ごとに手元へ引き取る。VMが消えたら借り直し、続きから走る。
 手元の実行が止まったときは、同じコマンドをもう一度流すとVMのジョブにつなぎ直す。
@@ -354,7 +359,8 @@ Colabには自分で作ったVMを保存する機能がない。環境は `scrip
 - `data relabel` は、省くと `--device cuda --precision fp16` で走る。Macで付けた値との差は
   平均2.4、最大31だった（20万局面、`--scale 430`）
 - L4は約2.6 CU/時で、学習は約14.6万局面/秒、付け直しは約1.3万局面/秒だった
-  （2026-12-15の実測）。同じ構成のM4 Proの学習は約9.7万局面/秒である
+  （2026-12-15の実測、付け直しはdlshogi）。AobaZeroの付け直しはL4で約3,500局面/秒、T4で約1,400局面/秒、
+  T4は約1.3 CU/時である（2026-12-30の実測）。同じ構成のM4 Proの学習は約9.7万局面/秒である
 - 初めて使うときは `uvx --from google-colab-cli==0.8.1 colab usage` でログインする
 
 ### 掃除する

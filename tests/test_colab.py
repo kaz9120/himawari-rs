@@ -19,10 +19,10 @@ SHIMS = {
     "sha256sum": """
 import hashlib, sys
 h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
-if "-c" in sys.argv:
-    want, path = sys.stdin.read().split(None, 1)
-    sys.exit(h(path.strip()) != want)
-print(h(sys.argv[1]), sys.argv[1])
+if len(sys.argv) == 1:
+    print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), "-")
+else:
+    print(h(sys.argv[1]), sys.argv[1])
 """,
     "stat": """
 import os, sys
@@ -44,6 +44,9 @@ class FakeColab:
         self.calls: list[tuple[str, ...]] = []
         self.full = 0  # この回数だけ、空きがないと断る
         self.refusal = "Backend returned HTTP 503 while allocating L4"
+        self.busy: set[str] = set()  # 空きのないGPU
+        self.strays: dict[str, str] = {}  # 名前のないVMの接続先 → GPU
+        self.late = False  # 断ったあとで、VMが裏で立ち上がる
         self.bin = root.parent / "shims"
         self.bin.mkdir()
         for name, body in SHIMS.items():
@@ -55,14 +58,23 @@ class FakeColab:
         self.calls.append(args)
         op = args[0]
         if op == "sessions":
-            return 0, "".join(f"[{s}]\n" for s in self.alive).encode(), ""
+            lines = [f"[{s}] {s}-end | Hardware: T4 | Shape: Standard\n" for s in self.alive]
+            lines += [f"[?] {end} | Hardware: {gpu} | Shape: Standard\n" for end, gpu in self.strays.items()]
+            return 0, "".join(lines).encode(), ""
         if op == "usage":
             return 0, b"Current balance: 1.00 compute units\n", ""
+        if op == "new" and args[-1] in self.busy:
+            if self.late:
+                self.strays[f"late-{len(self.calls)}"] = args[-1]
+            return 1, b"", self.refusal
         if op == "new" and self.full > 0:
             self.full -= 1
             return 1, b"", self.refusal
         if op == "new":
             self.alive.add(args[2])
+            return 0, b"", ""
+        if op == "stop" and args[2] in self.strays:
+            del self.strays[args[2]]
             return 0, b"", ""
         if op == "stop":
             self.alive.discard(args[2])
@@ -304,3 +316,49 @@ def test_stop_retries_until_confirmed(fake, monkeypatch):
     _break(fake, monkeypatch, lambda a: (1, b"", "timeout") if a[0] in ("stop", "sessions") and next(drops, False) else None)
     vm.stop()
     assert not fake.alive
+
+
+def test_push_places_a_slice_at_the_same_offset(fake):
+    """範囲だけを送っても、VMでは元のファイルと同じ位置で読める。"""
+    data = os.urandom(1000)
+    src = put(paths.TRAIN / "big.psv", data)
+    vm = colab.Vm("t")
+    vm.create("cpu")
+    item = colab.Item(src, limit=250, offset=400)
+    vm.push(item)
+    far = Path(colab.remote(src)).read_bytes()
+    assert far == bytes(400) + data[400:650]
+    before = len(fake.calls)
+    vm.push(item)
+    assert not [c for c in fake.calls[before:] if c[0] == "upload"]
+    vm.push(colab.Item(src, limit=250, offset=0))
+    assert Path(colab.remote(src)).read_bytes() == data[:250]
+
+
+def test_plan_relabel_sends_only_the_range(model):
+    job = cmd.plan(["data", "relabel", "o", "--in", "s", "--model", model, "--start", "30", "--count", "20"])
+    assert job.inputs[0] == colab.Item(paths.TRAIN / "s.psv", 800, 1200)
+
+
+def test_next_gpu_is_rented_when_the_first_is_full(fake, model, monkeypatch):
+    fake.busy = {"L4"}
+    put(paths.TRAIN / "s.psv", os.urandom(400))
+    far = colab.remote(paths.TRAIN / "o.psv")
+    fake_job(monkeypatch, f"sh -c 'cp {colab.remote(paths.TRAIN / 's.psv')} {far}; echo x > {far}.done'")
+    assert cmd.run(run_args("--gpu", "L4,T4", "data", "relabel", "o", "--in", "s", "--model", model)) == proc.OK
+    assert [c[-1] for c in fake.calls if c[0] == "new"] == ["L4", "T4"]
+    assert not fake.alive
+
+
+def test_vm_started_after_a_refusal_is_stopped(fake):
+    """断られたあとに立ち上がったVMだけを止め、元からあったものは残す。"""
+    fake.busy, fake.late = {"L4"}, True
+    fake.strays = {"notebook": "L4", "cpu-notebook": "NONE"}
+    with pytest.raises(colab.NoCapacity):
+        colab.Vm("t").create("L4")
+    assert fake.strays == {"notebook": "L4", "cpu-notebook": "NONE"}
+
+
+def test_unknown_gpu_is_refused():
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["colab", "run", "--gpu", "L4,V100", "data", "relabel", "o"])
