@@ -3,7 +3,13 @@
 //! stdin読み取りスレッド＋コマンドループ＋探索スレッド分離。
 //! 出力は行単位でロックしてflushする。
 
-mod book;
+#[cfg(target_os = "linux")]
+mod hugepage;
+
+/// 置換表と評価関数の重みを大きいメモリページに載せる
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: hugepage::HugePageAlloc = hugepage::HugePageAlloc;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +20,7 @@ use himawari_core::{Position, SFEN_STARTPOS};
 use himawari_engine::nnue::NnueNetwork;
 use himawari_engine::{EngineOptions, Limits, ThreadPool};
 
-use book::{Book, BookOptions, BookParams};
+use himawari_usi::book::{Book, BookOptions, BookParams};
 
 const ENGINE_NAME: &str = "Himawari";
 const ENGINE_AUTHOR: &str = "Kazumasa Yamamoto";
