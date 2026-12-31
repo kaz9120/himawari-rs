@@ -100,7 +100,7 @@ def fake(tmp_path, monkeypatch):
     monkeypatch.setattr(colab, "CHUNK", 100)
     monkeypatch.setattr(colab, "PULL_CHUNK", 64)
     monkeypatch.setattr(colab.Vm, "cli", lambda self, *a, stdin=None: f(self, *a, stdin=stdin))
-    monkeypatch.setattr(colab, "bootstrap", lambda vm: (root / "himawari-rs").mkdir(exist_ok=True))
+    monkeypatch.setattr(colab, "bootstrap", lambda vm, packages="": (root / "himawari-rs").mkdir(exist_ok=True))
     monkeypatch.setattr(cmd, "POLL", 0.05)
     monkeypatch.setattr(cmd, "CAPACITY_POLL", 0.01)
     monkeypatch.setattr(proc, "git", lambda *a: "")

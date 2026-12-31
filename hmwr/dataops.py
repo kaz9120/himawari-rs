@@ -311,14 +311,14 @@ def add_parsers(ss: argparse._SubParsersAction) -> None:
     )
     t.add_argument(
         "--device",
-        choices=("cpu", "coreml", "cuda"),
-        help="推論のデバイス。省くと使えるものを選ぶ",
+        choices=("cpu", "coreml", "cuda", "tensorrt"),
+        help="推論のデバイス。省くと使えるものを選ぶ。tensorrtはColab用で、T4でcudaの約1.5倍速い",
     )
     t.add_argument(
         "--precision",
         choices=("fp32", "fp16"),
         default="fp32",
-        help="推論の精度（既定 fp32）。fp16はcudaでだけ使える。L4で約1.5倍速く、"
+        help="推論の精度（既定 fp32）。fp16はcudaとtensorrtでだけ使える。L4で約1.5倍速く、"
         "評価値のずれは平均2.4だった",
     )
     t.add_argument("--batch", type=int, default=4096, metavar="N", help="一度に読み書きする件数（既定 4096）")

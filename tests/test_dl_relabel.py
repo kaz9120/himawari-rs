@@ -6,6 +6,7 @@
 
 import json
 import struct
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -284,3 +285,47 @@ def test_cli_aobazero_uses_its_own_model(capsys):
     argv = ["--dry-run", "data", "relabel", "t", "--in", "s", "--labeler", "aobazero"]
     assert cli.main(argv) == proc.OK
     assert "--labeler aobazero --model data/models/aobazero/20250407" in capsys.readouterr().out
+
+
+def test_short_batch_is_padded_to_the_fixed_shape():
+    x = {"a": np.ones((2, 3), dtype=np.float32)}
+    got = dl_relabel.padded(x, 4)["a"]
+    assert got.shape == (4, 3)
+    assert got.dtype == np.float32
+    assert got.sum() == 6
+    assert dl_relabel.padded(x, 2)["a"] is x["a"]
+
+
+def test_fixed_batch_drops_the_padding_and_keeps_the_order():
+    """固めた形で推論しても、端数の局面が抜けたり、埋めた分が混ざったりしない。"""
+
+    class Echo:
+        def run(self, _, x):
+            assert len(x["v"]) == 4
+            return [x["v"]]
+
+    lab = object.__new__(dl_relabel.DlshogiLabeler)
+    lab.infer_batch, lab.fixed, lab.logit, lab.session = 4, True, True, Echo()
+    lab._features = lambda rows: {"v": rows[:, :1].astype(np.float32)}
+    rows = np.arange(10, dtype=np.uint8).reshape(-1, 1)
+    want = 1 / (1 + np.exp(-np.arange(10.0)))
+    assert lab(rows) == pytest.approx(want)
+
+
+def test_fixed_batch_rewrites_only_the_first_dimension():
+    onnx = pytest.importorskip("onnx")
+    value = onnx.helper.make_tensor_value_info
+    graph = onnx.helper.make_graph(
+        [onnx.helper.make_node("Relu", ["x"], ["y"])], "g",
+        [value("x", onnx.TensorProto.FLOAT, ["n", 62, 9, 9])], [value("y", onnx.TensorProto.FLOAT, None)],
+    )  # fmt: skip
+    m = onnx.load_from_string(dl_relabel.fixed_batch(onnx.helper.make_model(graph).SerializeToString(), 512))
+    assert [d.dim_value for d in m.graph.input[0].type.tensor_type.shape.dim] == [512, 62, 9, 9]
+
+
+@pytest.mark.parametrize(("device", "precision"), [("cpu", "fp16"), ("tensorrt", "fp32")])
+def test_unsupported_precision_is_refused(device, precision):
+    pytest.importorskip("cshogi")
+    pytest.importorskip("onnxruntime")
+    with pytest.raises(ValueError, match="fp16"):
+        dl_relabel.DlshogiLabeler(Path("none.onnx"), device, precision)

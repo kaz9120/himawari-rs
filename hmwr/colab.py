@@ -82,6 +82,8 @@ class Job:
     # 終わってから引き取る
     outputs: list[Path] = field(default_factory=list)
     registry: bool = False
+    # scripts/colab/ のうち、このジョブだけが足すライブラリの一覧
+    packages: str = ""
 
 
 def scrub(text: str) -> str:
@@ -293,7 +295,7 @@ def _sha256(path: Path, size: int, offset: int = 0) -> str:
 # --- ジョブ ------------------------------------------------------------
 
 
-def bootstrap(vm: Vm) -> str:
+def bootstrap(vm: Vm, packages: str = "") -> str:
     """コミットを送り、環境を作る。送ったコミットを返す。"""
     commit = proc.git("rev-parse", "HEAD")
     with tempfile.TemporaryDirectory() as tmp:
@@ -305,7 +307,7 @@ def bootstrap(vm: Vm) -> str:
     script = (paths.SCRIPTS / "colab" / "bootstrap.sh").read_text(encoding="utf-8")
     out = vm.sh(
         f"cat > {ROOT}/bootstrap.sh <<'HMWR_EOF'\n{script}\nHMWR_EOF\n"
-        f"bash {ROOT}/bootstrap.sh {ROOT}/himawari.bundle {commit} 2>&1"
+        f"bash {ROOT}/bootstrap.sh {ROOT}/himawari.bundle {commit} {packages} 2>&1"
     )
     vm.report(out.decode("utf-8", "replace").strip())
     return commit

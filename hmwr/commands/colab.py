@@ -116,7 +116,7 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
     start, count = dataops.relabel_range(args)
     part = dataops._part(out)
     cond = dataops.part_record(part)
-    argv = _with_default(_with_default(inner, "--device", "cuda"), "--precision", "fp16")
+    argv = _with_default(_with_default(inner, "--precision", "fp16"), "--device", "tensorrt")
     return Job(
         name=args.name,
         argv=argv,
@@ -127,6 +127,7 @@ def _plan_relabel(inner: list[str], args: argparse.Namespace) -> Job:
         state=[cond],
         partial={part: out},
         outputs=[out, out.with_name(out.name + ".done")],
+        packages="requirements-relabel.txt",
     )
 
 
@@ -263,7 +264,7 @@ def _attempt(vm: Vm, job: Job, args: argparse.Namespace, beat) -> int:
             vm.report("走っているジョブにつなぎ直した")
         elif not (mine and code == 0):
             beat.update(detail={"stage": "準備"}, force=True)
-            colab.bootstrap(vm)
+            colab.bootstrap(vm, job.packages)
             for item in job.inputs:
                 vm.push(item)
             # 残したVMには手元より新しい途中経過がある。無いものだけを送る

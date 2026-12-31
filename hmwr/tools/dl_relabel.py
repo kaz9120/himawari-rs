@@ -272,7 +272,10 @@ def providers_for(device: str) -> list:
         return [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram"}), "CPUExecutionProvider"]
     if device == "cuda":
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    raise ValueError(f"知らないデバイス: {device}（cpu / coreml / cuda）")
+    if device == "tensorrt":
+        options = {"trt_fp16_enable": "True", "trt_max_workspace_size": str(8 << 30)}
+        return [("TensorrtExecutionProvider", options), "CUDAExecutionProvider"]
+    raise ValueError(f"知らないデバイス: {device}（cpu / coreml / cuda / tensorrt）")
 
 
 def auto_device() -> str:
@@ -288,6 +291,9 @@ def auto_device() -> str:
 
 # CUDAでの推論のバッチ。L4の実測で256が1024より2割速かった（2026-12-14）
 CUDA_INFER_BATCH = 256
+# TensorRTのバッチ。形が変わるたびに作り直すので固定する。T4の実測で256より4%速く、
+# 1024とは差がなかった（2026-12-31）
+TRT_INFER_BATCH = 512
 
 
 def logit_model(model: Path, precision: str) -> bytes:
@@ -316,6 +322,26 @@ def logit_model(model: Path, precision: str) -> bytes:
             warnings.simplefilter("ignore")
             m = float16.convert_float_to_float16(m, keep_io_types=True)
     return m.SerializeToString()
+
+
+def fixed_batch(model: bytes, batch: int) -> bytes:
+    """入力の1次元目をbatchに固めたONNXを返す。TensorRTは形ごとに最適化するので要る。"""
+    import onnx
+
+    m = onnx.load_from_string(model)
+    for x in m.graph.input:
+        x.type.tensor_type.shape.dim[0].Clear()
+        x.type.tensor_type.shape.dim[0].dim_value = batch
+    del m.graph.value_info[:]
+    return m.SerializeToString()
+
+
+def padded(x: dict, batch: int) -> dict:
+    """端数のバッチを0で埋めて、固めた形に合わせる。"""
+    return {
+        k: v if len(v) == batch else np.concatenate([v, np.zeros((batch - len(v), *v.shape[1:]), v.dtype)])
+        for k, v in x.items()
+    }
 
 
 def prefetched(make: Callable[[int], object], count: int, ahead: int = 8):
@@ -357,7 +383,7 @@ class DlshogiLabeler:
     勝率は手番側から見た値になる。psvのscoreも手番側から見た値なので、
     向きの変換は要らない。
 
-    CUDAでは小さいバッチに割って推論し、その間に次の入力特徴を先読みする。
+    GPUでは小さいバッチに割って推論し、その間に次の入力特徴を先読みする。
     """
 
     def __init__(self, model: Path, device: str | None = None, precision: str = "fp32"):
@@ -372,23 +398,30 @@ class DlshogiLabeler:
                 "整数へキャストする（Issue #556）"
             ) from e
         self.device = device or auto_device()
-        if precision == "fp16" and self.device != "cuda":
-            raise ValueError(f"fp16はcudaでだけ使える（いまは {self.device}）")
+        gpu = self.device in ("cuda", "tensorrt")
+        if precision == "fp16" and not gpu:
+            raise ValueError(f"fp16はcudaとtensorrtでだけ使える（いまは {self.device}）")
+        if precision != "fp16" and self.device == "tensorrt":
+            raise ValueError("tensorrtは --precision fp16 でだけ使える")
         self.logit = precision == "fp16"
         options = ort.SessionOptions()
         options.log_severity_level = 3  # CoreMLの分割の警告を黙らせる。値には影響しない
-        if self.device == "cuda" and hasattr(ort, "preload_dlls"):
+        if gpu and hasattr(ort, "preload_dlls"):
             ort.preload_dlls()
+        if self.device == "tensorrt":
+            import tensorrt  # noqa: F401 - onnxruntimeが使うライブラリを先に読み込む
         providers = providers_for(self.device)
+        self.fixed = self.device == "tensorrt"
+        source = logit_model(model, precision) if self.logit else str(model)
         self.session = ort.InferenceSession(
-            logit_model(model, precision) if self.logit else str(model),
+            fixed_batch(source, TRT_INFER_BATCH) if self.fixed else source,
             sess_options=options, providers=providers,
         )  # fmt: skip
         want = providers[0] if isinstance(providers[0], str) else providers[0][0]
         if self.session.get_providers()[0] != want:
             # onnxruntimeは使えないプロバイダを黙って外し、CPUで走る
             raise RuntimeError(f"{want} で動いていない: {self.session.get_providers()}")
-        self.infer_batch = CUDA_INFER_BATCH if self.device == "cuda" else None
+        self.infer_batch = {"cuda": CUDA_INFER_BATCH, "tensorrt": TRT_INFER_BATCH}.get(self.device)
         self.board = cshogi.Board()
         self.dlshogi = dlshogi
         self.f1 = dlshogi.FEATURES1_NUM
@@ -414,11 +447,16 @@ class DlshogiLabeler:
     def __call__(self, records: np.ndarray) -> np.ndarray:
         size = self.infer_batch or max(len(records), 1)
         count = math.ceil(len(records) / size)
+
+        def make(i: int) -> dict:
+            x = self._features(records[i * size : (i + 1) * size])
+            return padded(x, size) if self.fixed else x
+
         out = [
             self.session.run(None if self.logit else ["output_value"], x)[0].reshape(-1)
-            for x in prefetched(lambda i: self._features(records[i * size : (i + 1) * size]), count)
+            for x in prefetched(make, count)
         ]
-        values = np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
+        values = (np.concatenate(out) if out else np.zeros(0, dtype=np.float32))[: len(records)]
         return 1.0 / (1.0 + np.exp(-values.astype(np.float64))) if self.logit else values
 
 

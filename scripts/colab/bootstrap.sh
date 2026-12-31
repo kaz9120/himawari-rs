@@ -3,10 +3,11 @@
 #
 # ColabにはVMのイメージを保存する機能がない。毎回まっさらなVMから、
 # このスクリプトと requirements.txt で同じ環境を作る。
-# 引数: <gitのbundle> <コミット>
+# 引数: <gitのbundle> <コミット> [足すライブラリの一覧]
 set -euo pipefail
 BUNDLE="$1"
 COMMIT="$2"
+PACKAGES="${3:-}"
 REPO=/content/himawari-rs
 VENV=/content/venv
 
@@ -20,7 +21,8 @@ git -C "$REPO" -c advice.detachedHead=false checkout --quiet "$COMMIT"
 
 command -v uv >/dev/null || pip install -q uv
 [[ -d "$VENV" ]] || uv venv --quiet --python 3.12 "$VENV"
-uv pip install --quiet --python "$VENV/bin/python" -r "$REPO/scripts/colab/requirements.txt"
+uv pip install --quiet --python "$VENV/bin/python" -r "$REPO/scripts/colab/requirements.txt" \
+	${PACKAGES:+-r "$REPO/scripts/colab/$PACKAGES"}
 
 if [[ ! -x "$HOME/.cargo/bin/rustup" ]]; then
 	curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |

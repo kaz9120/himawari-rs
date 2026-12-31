@@ -1,0 +1,3 @@
+# data relabel だけが使う。数GBあるので、学習のVMには入れない
+# onnxruntime-gpu 1.32.0 が読むのは TensorRT 10 である（libnvinfer.so.10）
+tensorrt-cu13==10.16.1.11
