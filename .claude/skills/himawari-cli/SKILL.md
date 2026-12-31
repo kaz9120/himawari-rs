@@ -413,6 +413,10 @@ hmwr book stats
 hmwr book release <DB> <番号> --apply
 ```
 
+定跡どうしは `hmwr match run <名前> --base-book book-v7 --cand-book petabook233` で比べる。
+`data/book/` に無ければ、配布した定跡（`book-v<番号>`）と、やねうら王の公開定跡の抜粋（`petabook233`）は
+取ってくる。既定の開始局面集では定跡が引かれないので、`--openings fg3500_ply6` を付ける。
+
 `kifu rate` は対局者ページのグラフの元データを読む。初日からの全履歴が入って
 いるので、いつ取っても同じ系列になる。`--csv` で全履歴、`--days N` で直近の
 日数を変えられる。強さの指標はこの値である。CSVは年ごとに分かれており、
