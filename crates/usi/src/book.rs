@@ -139,7 +139,7 @@ fn swap_case(c: char) -> char {
 /// sfenのキーを180度回転させ、先後を入れ替える
 /// （position.cppの `Position::sfen_to_flipped_sfen`）。
 /// 盤面・手番・手駒の3つを反転させる。形が壊れていればNoneを返す。
-fn flip_key(key: &str) -> Option<String> {
+pub fn flip_key(key: &str) -> Option<String> {
     let mut f = key.split_whitespace();
     let board = f.next()?;
     let stm = f.next()?;
@@ -249,7 +249,7 @@ fn flip_hands(hands: &str) -> Option<String> {
 
 /// USI表記の指し手を180度回転させる（types.hの `flip_move`）。
 /// 空文字はそのまま返す（予想応手なしを表す）。
-fn flip_usi_move(m: &str) -> Option<String> {
+pub fn flip_usi_move(m: &str) -> Option<String> {
     if m.is_empty() {
         return Some(String::new());
     }

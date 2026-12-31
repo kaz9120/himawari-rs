@@ -26,6 +26,7 @@ from pathlib import Path
 
 from .. import conditions, config, heartbeat, paths, proc, sprt_log
 from ..tools import book_ref
+from . import book
 
 # 異常終了からの再開を数える上限。判定に至らないまま無限に試し続けない
 MAX_RETRY = 20
@@ -91,7 +92,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         "--base-book",
         metavar="名前",
         help="baseline側の定跡。data/book/<名前>.db。無ければ book-v<番号>（配布した定跡）と "
-        f"{book_ref.PETABOOK}（やねうら王の公開定跡の抜粋）は取ってくる",
+        f"{book_ref.PETABOOK}（やねうら王の公開定跡の抜粋）は取ってくる。"
+        f"名前の末尾に {book.PROPAGATED} を付けると、評価値を手前の局面へ戻したもの",
     )
     t.add_argument("--cand-book", metavar="名前", help="candidate側の定跡")
     t.add_argument(
@@ -259,27 +261,9 @@ def settings(args: argparse.Namespace) -> dict[str, str]:
     return env
 
 
-def _book_file(name: str) -> Path:
-    return paths.BOOK / f"{paths.check_name(name)}.db"
-
-
 def _book_opt(name: str | None) -> tuple[str, ...]:
     """定跡を読ませるUSIオプション。対局はリポジトリのルートで走るので、相対パスで渡す。"""
-    return (f"BookFile={paths.rel(_book_file(name))}",) if name else ()
-
-
-def require_book(name: str) -> None:
-    """定跡のファイルを揃える。名前から取れるものは取ってくる。"""
-    out = _book_file(name)
-    if out.is_file():
-        return
-    if not book_ref.known(name):
-        raise proc.Fail(f"定跡がない: {paths.rel(out)}")
-    print(f"定跡を取ってくる: {name}", flush=True)
-    try:
-        book_ref.fetch(name, out, paths.REPO / "openings" / book_ref.STARTS)
-    except (OSError, ValueError, subprocess.CalledProcessError) as e:
-        raise proc.Fail(f"定跡を取れない: {name}（{e}）") from e
+    return (f"BookFile={paths.rel(book.path(name))}",) if name else ()
 
 
 def _stop_pairs(text: str) -> int:
@@ -347,7 +331,7 @@ def run(args: argparse.Namespace) -> int:
     def prepare() -> None:
         if not args.dry_run:
             for name in {args.base_book, args.cand_book} - {None}:
-                require_book(name)
+                book.require(name)
             require_files(spec)
 
     rest = [a for a in args.argv if a not in ("--dry-run", "--foreground")]

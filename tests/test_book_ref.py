@@ -1,11 +1,12 @@
 """対局で比べる定跡の取得と抜粋。"""
 
 import hashlib
+import os
 
 import pytest
 
 from hmwr import cli, paths, proc
-from hmwr.commands import match
+from hmwr.commands import book
 from hmwr.tools import book_ref
 
 START = book_ref.START
@@ -100,11 +101,60 @@ def test_match_passes_the_book_of_each_side(capsys):
 def test_a_missing_book_is_fetched_only_when_its_source_is_known(monkeypatch):
     got = []
     monkeypatch.setattr(book_ref, "fetch", lambda name, out, starts: got.append((name, out)))
-    match.require_book("book-v7")
+    book.require("book-v7")
     assert got == [("book-v7", paths.BOOK / "book-v7.db")]
     with pytest.raises(proc.Fail):
-        match.require_book("no-such-book")
+        book.require("no-such-book")
     paths.BOOK.mkdir(parents=True)
     (paths.BOOK / "mine.db").write_text("", encoding="utf-8")
-    match.require_book("mine")
+    book.require("mine")
     assert len(got) == 1
+
+
+def test_a_propagated_book_is_made_from_its_source(monkeypatch):
+    ran = []
+
+    def fake(argv, **_):
+        ran.append(argv[1:])
+        (paths.BOOK / "mine-prop.db").write_text("", encoding="utf-8")
+        return proc.OK
+
+    monkeypatch.setattr(book, "_tool", lambda: "book")
+    monkeypatch.setattr(book.proc, "run", fake)
+    paths.BOOK.mkdir(parents=True)
+    source, out = paths.BOOK / "mine.db", paths.BOOK / "mine-prop.db"
+    source.write_text("", encoding="utf-8")
+    book.require("mine-prop")
+    assert ran == [["propagate", "--from", str(source), "--out", str(out)]]
+    os.utime(source, (1, 1))
+    book.require("mine-prop")
+    assert len(ran) == 1, "あるものは作り直さない"
+
+    os.utime(out, (0, 0))
+    with pytest.raises(proc.Fail, match="より古い"):
+        book.require("mine-prop")
+
+
+def test_mining_starts_from_a_copy_of_the_base(monkeypatch, tmp_path):
+    monkeypatch.setattr(book, "_tool", lambda: "book")
+    ran = []
+    monkeypatch.setattr(book.proc, "run", lambda argv, **_: ran.append(argv) or proc.OK)
+    paths.BOOK.mkdir(parents=True)
+    paths.NETS.mkdir(parents=True, exist_ok=True)
+    (paths.NETS / "n.hmwr").write_text("", encoding="utf-8")
+    (paths.BOOK / "old.db").write_text("old", encoding="utf-8")
+    argv = ["book", "mine", "new", "--from", "old", "--eval", "n", "--order", "own-best", "--workers", "6"]
+    argv += ["--openings", "fg3500_ply6", "--replies", "old", "--foreground"]
+    assert cli.main(argv) == proc.OK
+    new = paths.BOOK / "new.db"
+    assert new.read_text(encoding="utf-8") == "old"
+    assert ran[0][-6:] == [
+        "--workers", "6",
+        "--openings", str(paths.REPO / "openings" / "fg3500_ply6.txt"),
+        "--replies", str(paths.BOOK / "old.db"),
+    ]  # fmt: skip
+    # 2度目は続きから掘る。土台で上書きしない
+    new.write_text("dug", encoding="utf-8")
+    assert cli.main(argv) == proc.OK
+    assert new.read_text(encoding="utf-8") == "dug"
+    assert cli.main(["--dry-run", "book", "mine", "new", "--workers", "2"]) == proc.USAGE
