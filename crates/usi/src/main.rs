@@ -4,6 +4,13 @@
 //! 出力は行単位でロックしてflushする。
 
 mod book;
+#[cfg(target_os = "linux")]
+mod hugepage;
+
+/// 置換表と評価関数の重みを大きいメモリページに載せる
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: hugepage::HugePageAlloc = hugepage::HugePageAlloc;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
