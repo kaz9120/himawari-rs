@@ -267,6 +267,17 @@ def test_a_failed_speed_test_does_not_report_an_old_result(api, machine):
     assert "前の結果" not in "".join(str(c) for c in calls)
 
 
+def test_a_finished_mining_reports_how_long_it_took(api, machine):
+    calls, _ = api
+    dug = f"{paths.REPO}/data/book/x.db に 12局面を書き出しました（90秒）"
+    machine("print('古い行'); " + f"[print('[{{}}局面 7s]'.format(i)) for i in range(5)]; print({dug!r})")
+    assert job._run(_issue(["book", "mine", "x"]), resumed=False, lock_fd=0) == proc.OK
+    body = [c for c in calls if c[1].endswith("/comments")][-1][2]["body"]
+    assert "[4局面 7s]\ndata/book/x.db に 12局面を書き出しました（90秒）" in body
+    assert "古い行" not in body
+    assert "12局面" in job._digging(paths.log("job", "7"))
+
+
 def test_a_speed_test_takes_no_launch_mode():
     assert job._command(NPS, job.check(NPS), resumed=True)[2:] == NPS
 

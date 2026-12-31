@@ -477,9 +477,15 @@ def _watch(child: subprocess.Popen, number: int, note: int, area: str, name: str
                 return True
             if time.monotonic() - reported >= REPORT:
                 reported = time.monotonic()
-                text = progress(area, name)
+                text = _digging(paths.log("job", str(number))) if area == "book" else progress(area, name)
                 if text:
                     _api("PATCH", f"issues/comments/{note}", {"body": text})
+
+
+def _digging(log: Path) -> str:
+    """定跡を掘っている途中経過。ログの最後の行に、局面数と経過秒と手数が載っている。"""
+    last = _tail(log, 1)
+    return f"実行中（{time.strftime('%Y-%m-%dT%H:%M:%S%z')}）:\n\n```\n{_public(last)}\n```" if last else ""
 
 
 def progress(area: str, name: str) -> str:
@@ -518,7 +524,7 @@ def _finish(number: int, job: dict, name: str, code: int, log: Path) -> int:
     elif area not in ("book", "nps", COLAB) and result.is_file():
         state, body = DONE, f"`{name}` が終わった。\n\n```result\n{result.read_text(encoding='utf-8').strip()}\n```"
     elif area == "book" and code == proc.OK:
-        state, body = DONE, f"`{name}` が終わった。"
+        state, body = DONE, f"`{name}` が終わった。\n\n```\n{_public(_tail(log, 3))}\n```"
     elif area == COLAB and code == proc.OK:
         state, body = DONE, f"`{name}` が終わった。成果物は専用機にある。\n\n```\n{_tail(log)}\n```"
     else:
@@ -532,10 +538,10 @@ def _finish(number: int, job: dict, name: str, code: int, log: Path) -> int:
     return proc.OK if state == DONE else proc.RUNTIME
 
 
-def _tail(log: Path) -> str:
+def _tail(log: Path, count: int = LOG_TAIL) -> str:
     # 進み具合は \r で上書きされる。CUの残高の行は公開しない
     lines = log.read_text(encoding="utf-8", errors="replace").replace("\r", "\n").splitlines()
-    return "\n".join([x for x in lines if x.strip() and "compute units" not in x][-LOG_TAIL:])
+    return "\n".join([x for x in lines if x.strip() and "compute units" not in x][-count:])
 
 
 def _close(number: int, pull: int | None, state: str, body: str) -> None:
