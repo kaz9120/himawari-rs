@@ -778,6 +778,10 @@ def relabel(args: argparse.Namespace) -> int:
         return relabel_in_place(args)
     source = _single_input(args)
     start, count = relabel_range(args)
+    from .tools import relabel_bench
+
+    relabel_bench.run(source, paths.REPO / relabel_model(args))
+    raise proc.Fail("計測だけで終わる")
     model = _model_text(args)
     record = [
         f"relabel --labeler {args.labeler}{model} --scale {args.scale:g}"
