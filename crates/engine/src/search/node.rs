@@ -256,7 +256,6 @@ impl Worker {
         let node_value = 'node: {
             let mut best = -VALUE_INFINITE;
             let mut best_move = Move::NONE;
-            let mut best_move_is_capture = false;
             let mut count = 0u32;
 
             while let Some(m) = picker.next(&self.pos, &self.hist, &cont) {
@@ -419,7 +418,6 @@ impl Worker {
                     best = value;
                     if value > alpha {
                         best_move = m;
-                        best_move_is_capture = is_capture;
                         if PV {
                             pv.clear();
                             pv.push(m);
@@ -474,7 +472,6 @@ impl Worker {
                 beta,
                 best,
                 best_move,
-                best_move_is_capture,
                 &quiets_searched,
                 &captures_searched,
             );
@@ -505,7 +502,6 @@ impl Worker {
         beta: Value,
         best: Value,
         best_move: Move,
-        best_move_is_capture: bool,
         quiets_searched: &[Move],
         captures_searched: &[Move],
     ) {
@@ -611,14 +607,12 @@ impl Worker {
             );
         }
 
-        // correction history更新。最善手が取る手でなく、
-        // 誤差の向きが最善手の有無と一致するときだけ蓄積する
-        // （yaneuraou-search.cpp:4410-4418）。参照実装は除外手つき探索でも
+        // correction history更新。誤差の向きが最善手の有無と一致するときだけ
+        // 蓄積する（yaneuraou-search.cpp:4410-4418）。参照実装は最善手が取る手の
+        // ノードを除くが、本エンジンでは除かない。除かないほうが、補正後の
+        // 静的評価が別に読み直した値へ近づいた。参照実装は除外手つき探索でも
         // 更新するので、TT storeと違いここは条件に入れない
-        if !in_check
-            && !(best_move != Move::NONE && best_move_is_capture)
-            && (best > static_eval) == (best_move != Move::NONE)
-        {
+        if !in_check && (best > static_eval) == (best_move != Move::NONE) {
             let w = if best_move != Move::NONE { 12 } else { 17 };
             // クランプ幅は値域の1/4（history.h:30のCORRECTION_HISTORY_LIMIT=1024）
             let bonus = ((best - static_eval) * depth as i32 * w / 128).clamp(-256, 256);
