@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.63.0](https://github.com/kaz9120/himawari-rs/compare/v0.62.14...v0.63.0) (2027-01-01)
+
+
+### 棋力向上
+
+* 静的評価の補正を参照実装の1.5倍に強める（+34.2 Elo） ([#1139](https://github.com/kaz9120/himawari-rs/issues/1139)) ([d70ff0f](https://github.com/kaz9120/himawari-rs/commit/d70ff0f0393590d493f0bda30d70741cdf513f26))
+
 ## [0.62.14](https://github.com/kaz9120/himawari-rs/compare/v0.62.13...v0.62.14) (2026-12-31)
 
 

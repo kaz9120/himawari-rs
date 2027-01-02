@@ -780,7 +780,7 @@ impl Worker {
 
     /// correction historyの6要素を重み付きで合成する。
     /// 出典はやねうら王の `correction_value()`（yaneuraou-search.cpp:724-737）。
-    /// 131072で割る前の値を返す。LMRのリダクションもこの値を読む。
+    /// `CORR_DIVISOR` で割る前の値を返す。LMRのリダクションもこの値を読む。
     #[inline]
     fn correction_value(&self, ply: usize) -> i32 {
         let (pcv, micv, bnpcv, wnpcv) = self.shared.hists.corr.probe(&self.pos);
