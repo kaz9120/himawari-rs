@@ -425,8 +425,10 @@ hmwr book release <DB> <番号> --apply
 
 ```
 hmwr job submit book mine <名前> --from book-v7 --order own-best --openings fg3500_ply6 \
-  --replies petabook233-full --threads 1 --workers 6 --hash 512 --max-positions <局面数>
+  --replies petabook233-full --depth 28 --threads 1 --workers 6 --hash 512 --max-positions <局面数>
 ```
+
+専用機ではこの条件で1局面1.27秒かかった（2027-01-01、1万局面の平均）。1日で約6.8万局面である。
 
 `kifu rate` は対局者ページのグラフの元データを読む。初日からの全履歴が入って
 いるので、いつ取っても同じ系列になる。`--csv` で全履歴、`--days N` で直近の
