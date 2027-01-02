@@ -129,7 +129,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
         "再現できない。成果物そのものを保存する。"
         "既定では作らない。実際に作るには --apply を付ける。",
     )
-    t.add_argument("file", metavar="DB")
+    t.add_argument("file", metavar="DB", help="定跡ファイル。名前だけなら data/book/<名前>.db")
     t.add_argument("version", type=int, metavar="番号")
     t.add_argument("--gen-log", metavar="ログ", help="生成時のログ。条件をノートへ載せる")
     t.add_argument("--notes", metavar="文", help="リリースノートへの追記")
@@ -342,6 +342,11 @@ def stats(args: argparse.Namespace) -> int:
 
 def release(args: argparse.Namespace) -> int:
     db = Path(args.file)
+    if db.stem.startswith(book_ref.PETABOOK):
+        raise proc.Fail(f"他のプロジェクトの定跡は配らない: {args.file}")
+    if "/" not in args.file and not db.suffix:
+        require(args.file)
+        db = path(args.file)
     if not db.is_file():
         raise proc.Fail(f"定跡ファイルがない: {db}")
     release_mod.check_version(args.version)
@@ -359,7 +364,8 @@ def release(args: argparse.Namespace) -> int:
         if line.startswith("sfen")
     )
     size = release_mod.file_size(db)
-    gen = _read_gen_log(args.gen_log)
+    gen_log = args.gen_log or paths.log("book", db.stem.removesuffix(PROPAGATED))
+    gen = _read_gen_log(str(gen_log))
     # アセットは固定名で配る。手元の名前はノートに残す
     asset_name = config.BOOK_ASSET
 
@@ -412,5 +418,7 @@ def _read_gen_log(path: str | None) -> dict[str, str]:
     for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
         for key in ("BookGen:", "EvalFile:"):
             if line.startswith(key) and key.rstrip(":") not in found:
-                found[key.rstrip(":")] = line[len(key) :].strip()
+                # ノートは公開されるので、手元の置き場を外す
+                text = line[len(key) :].strip().replace(f"{paths.REPO}/", "")
+                found[key.rstrip(":")] = text.replace(str(Path.home()), "~")
     return found

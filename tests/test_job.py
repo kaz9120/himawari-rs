@@ -278,6 +278,15 @@ def test_a_finished_mining_reports_how_long_it_took(api, machine):
     assert "12局面" in job._digging(paths.log("job", "7"))
 
 
+def test_a_book_is_released_by_name_only():
+    argv = ["book", "release", "own-prop", "8", "--apply"]
+    parsed = job.check(argv)
+    assert parsed.name == "own-prop"
+    assert job._command(argv, parsed, resumed=True)[2:] == argv
+    with pytest.raises((proc.Fail, paths.BadName)):
+        job.check(["book", "release", "data/nets/x.hmwr", "8", "--apply"])
+
+
 def test_a_speed_test_takes_no_launch_mode():
     assert job._command(NPS, job.check(NPS), resumed=True)[2:] == NPS
 

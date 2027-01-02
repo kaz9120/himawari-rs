@@ -6,6 +6,7 @@
 """
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -491,6 +492,19 @@ def test_book_release_is_dry_by_default(capsys, tmp_path):
     out = capsys.readouterr().out
     assert "dry-runのため作成しない" in out
     assert "| 局面数 | 2 |" in out
+
+
+def test_book_release_takes_a_name_and_hides_local_paths(capsys):
+    """名前で渡すと、掘ったときのログから条件を載せる。手元の置き場は載せない。"""
+    paths.BOOK.mkdir(parents=True, exist_ok=True)
+    (paths.BOOK / "own-prop.db").write_text("#YANEURAOU-DB2016 1.00\nsfen a\n", encoding="utf-8")
+    gen = f"BookGen: mine depth=28 replies={paths.REPO}/data/book/r.db\nEvalFile: {Path.home()}/x.hmwr\n"
+    paths.log("book", "own").write_text(gen, encoding="utf-8")
+    assert cli.main(["--dry-run", "book", "release", "own-prop", "8"]) == proc.OK
+    out = capsys.readouterr().out
+    assert "mine depth=28 replies=data/book/r.db" in out and "~/x.hmwr" in out
+    assert str(Path.home()) not in out.split("--- ノート本文 ---")[1]
+    assert cli.main(["--dry-run", "book", "release", "petabook233", "8"]) == proc.RUNTIME
 
 
 def test_book_release_ships_the_fixed_asset_name(capsys, tmp_path):
