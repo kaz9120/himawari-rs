@@ -37,10 +37,10 @@ from . import nps
 EXPERIMENT, QUEUED, RUNNING, DONE, FAILED = "experiment", "queued", "running", "done", "failed"
 SCHEMA = 1
 # 積めるコマンド。どれも途中で落ちても、同じコマンドで続きから走る。
-# nps run だけは数分で終わるので、初めから測り直す
+# nps run と book release は数分で終わるので、初めからやり直す。リリースのタグが既にあれば作らずに止まる
 ALLOWED = {
     ("sprt", "run"), ("sprt", "net"), ("sprt", "extend"), ("match", "run"), ("spsa", "run"), ("book", "mine"),
-    ("nps", "run"), ("colab", "run"),
+    ("nps", "run"), ("colab", "run"), ("book", "release"),
 }  # fmt: skip
 # 比較元とのペアを自分で作るコマンド
 PAIRED = {("sprt", "run"), ("nps", "run")}
@@ -126,6 +126,9 @@ def check(argv: list[str]) -> argparse.Namespace:
         raise proc.Fail(f"コマンドを解釈できない: {' '.join(argv)}", proc.USAGE) from e
     if argv[0] == COLAB:
         args.name = colab_command.plan(args.inner).name
+    if argv[:2] == ["book", "release"]:
+        # 専用機の定跡だけを、名前で配る。パスで渡せると、手元のほかのファイルまで公開できてしまう
+        args.name = args.file
     paths.check_name(args.name)
     if argv[:2] == ["sprt", "extend"] and not args.max_pairs:
         # 途中で落ちたあとに、どこまで延ばすつもりだったかを棋譜からは決められない
@@ -457,8 +460,8 @@ def _command(argv: list[str], parsed: argparse.Namespace, *, resumed: bool) -> l
     if resumed and argv[:2] == ["sprt", "extend"] and not (paths.SPRT / f"{parsed.name}.result").is_file():
         # 見送りの結果は退避済みで、もう一度延ばすと「結果がない」で止まる。対局だけを続ける
         mode = "--worker"
-    # nps run は切り離しの起動を持たず、いつもその場で走る
-    tail = [] if argv[0] == "nps" else [mode]
+    # nps run と book release は切り離しの起動を持たず、いつもその場で走る
+    tail = [] if argv[0] == "nps" or argv[:2] == ["book", "release"] else [mode]
     return [sys.executable, str(jobs_dir(MATCH) / "bin" / "hmwr"), *argv, *tail]
 
 
